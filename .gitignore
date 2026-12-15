@@ -1,0 +1,20 @@
+# Build artifacts
+OrbisMgr.elf
+OrbisMgr-host
+OrbisMgr-host.dSYM/
+backend/include/assets.h
+
+# Frontend dependencies & build
+frontend/node_modules/
+frontend/dist/
+
+# Host simulator runtime files
+fan_rules.txt
+autoload.txt
+autobackup.txt
+plugins.ini
+orbismgr/
+
+# OS / Editor
+.DS_Store
+*.swp
