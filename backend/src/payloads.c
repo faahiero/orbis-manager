@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -13,16 +14,17 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_PAYLOADS 32
+#define MAX_PAYLOADS   32
+#define MAX_INI_LINES  1024
 
 #ifdef HOST_SIM
-#define PAYLOAD_DIR "."
-#define AUTOLOAD_FILE "./autoload.txt"
+#define PAYLOAD_DIR    "."
+#define AUTOLOAD_FILE  "./autoload.txt"
 #define AUTOLOAD_GUARD "./.autoload.done"
 #else
-#define PAYLOAD_DIR "/data/payloads"
-#define AUTOLOAD_DIR "/data/orbismgr"
-#define AUTOLOAD_FILE "/data/orbismgr/autoload.txt"
+#define PAYLOAD_DIR    "/data/payloads"
+#define AUTOLOAD_DIR   "/data/orbismgr"
+#define AUTOLOAD_FILE  "/data/orbismgr/autoload.txt"
 #define AUTOLOAD_GUARD "/tmp/orbismgr_autoload.done"
 #endif
 
@@ -38,11 +40,11 @@ static int valid_payload_name(const char *name) {
     return has_payload_ext(name);
 }
 
-void payloads_append_json(char *buf, size_t cap, size_t *off) {
+void payloads_append_json(strbuf_t *sb) {
     DIR *dir = opendir(PAYLOAD_DIR);
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     if (!dir) {
-        appendf(buf, cap, off, "]");
+        sb_appendf(sb, "]");
         return;
     }
     int added = 0;
@@ -55,12 +57,12 @@ void payloads_append_json(char *buf, size_t cap, size_t *off) {
         size_t sz = (stat(full, &st) == 0) ? (size_t)st.st_size : 0;
         char esc[128];
         json_escape(ent->d_name, esc, sizeof(esc));
-        appendf(buf, cap, off, "%s{\"name\":\"%s\",\"size\":%zu}",
-                added > 0 ? "," : "", esc, sz);
+        sb_appendf(sb, "%s{\"name\":\"%s\",\"size\":%zu}",
+                   added > 0 ? "," : "", esc, sz);
         added++;
     }
     closedir(dir);
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 }
 
 int payloads_launch(const char *filename) {
@@ -75,34 +77,32 @@ int payloads_launch(const char *filename) {
     orbis_notify("Payload iniciado (simulado)");
     return 0;
 #else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+        return -1;
+    }
+
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
 
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || sz > 16 * 1024 * 1024) {
+    char *chunk = malloc(STREAM_CHUNK);
+    if (!chunk) {
         fclose(fp);
         return -1;
     }
-
-    void *data = malloc((size_t)sz);
-    if (!data) {
-        fclose(fp);
-        return -1;
-    }
-    if (fread(data, 1, (size_t)sz, fp) != (size_t)sz) {
-        free(data);
-        fclose(fp);
-        return -1;
-    }
-    fclose(fp);
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
-        free(data);
+        free(chunk);
+        fclose(fp);
         return -1;
     }
+
+    struct timeval tv;
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -112,20 +112,33 @@ int payloads_launch(const char *filename) {
 
     if (connect(sock, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         close(sock);
-        free(data);
+        free(chunk);
+        fclose(fp);
         return -1;
     }
 
-    size_t sent = 0;
-    while (sent < (size_t)sz) {
-        ssize_t n = send(sock, (const char *)data + sent, (size_t)sz - sent, 0);
-        if (n <= 0) break;
-        sent += (size_t)n;
+    int err = 0;
+    size_t total_sent = 0;
+    size_t n;
+    while ((n = fread(chunk, 1, STREAM_CHUNK, fp)) > 0) {
+        size_t sent = 0;
+        while (sent < n) {
+            ssize_t w = send(sock, chunk + sent, n - sent, 0);
+            if (w <= 0) {
+                err = 1;
+                break;
+            }
+            sent += (size_t)w;
+        }
+        if (err) break;
+        total_sent += sent;
     }
 
     close(sock);
-    free(data);
-    if (sent == (size_t)sz) {
+    free(chunk);
+    fclose(fp);
+
+    if (!err && total_sent == (size_t)st.st_size) {
         orbis_log_add("ELFLDR", "Payload iniciado: %s", filename);
         char msg[128];
         snprintf(msg, sizeof(msg), "Payload iniciado: %s", filename);
@@ -138,12 +151,12 @@ int payloads_launch(const char *filename) {
 
 static pthread_mutex_t g_auto_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void autoload_append_json(char *buf, size_t cap, size_t *off) {
+void autoload_append_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_auto_lock);
     FILE *fp = fopen(AUTOLOAD_FILE, "r");
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     if (!fp) {
-        appendf(buf, cap, off, "]");
+        sb_appendf(sb, "]");
         pthread_mutex_unlock(&g_auto_lock);
         return;
     }
@@ -157,11 +170,11 @@ void autoload_append_json(char *buf, size_t cap, size_t *off) {
         if (len == 0 || line[0] == '#') continue;
         char esc[128];
         json_escape(line, esc, sizeof(esc));
-        appendf(buf, cap, off, "%s\"%s\"", added > 0 ? "," : "", esc);
+        sb_appendf(sb, "%s\"%s\"", added > 0 ? "," : "", esc);
         added++;
     }
     fclose(fp);
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
     pthread_mutex_unlock(&g_auto_lock);
 }
 
@@ -177,7 +190,7 @@ int autoload_save_list(const char *csv_names) {
     }
 
     if (csv_names && csv_names[0] != '\0') {
-        char copy[1024];
+        char copy[1536];
         snprintf(copy, sizeof(copy), "%s", csv_names);
         char *saveptr = NULL;
         char *tok = strtok_r(copy, ",", &saveptr);
@@ -276,16 +289,32 @@ static int valid_prx_name(const char *name) {
     return is_prx_file(name);
 }
 
+/* Exact basename match on an active (non-commented) plugins.ini line */
+static int ini_line_matches_plugin(const char *line, const char *name) {
+    const char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == ';' || *s == '#' || *s == '[' || *s == '\0' || *s == '\n' || *s == '\r') {
+        return 0;
+    }
+    char trimmed[256];
+    snprintf(trimmed, sizeof(trimmed), "%s", s);
+    size_t len = strlen(trimmed);
+    while (len > 0 && (trimmed[len - 1] == '\n' || trimmed[len - 1] == '\r' ||
+                       trimmed[len - 1] == ' '  || trimmed[len - 1] == '\t')) {
+        trimmed[--len] = '\0';
+    }
+    const char *base = strrchr(trimmed, '/');
+    base = base ? (base + 1) : trimmed;
+    return strcmp(base, name) == 0;
+}
+
 static int plugin_is_enabled_in_ini(const char *name) {
     FILE *fp = fopen(GH_PLUGINS_INI, "r");
     if (!fp) return 0;
     char line[256];
     int enabled = 0;
     while (fgets(line, sizeof(line), fp)) {
-        char *s = line;
-        while (*s == ' ' || *s == '\t') s++;
-        if (*s == ';' || *s == '#' || *s == '[' || *s == '\0' || *s == '\n') continue;
-        if (strstr(s, name) != NULL) {
+        if (ini_line_matches_plugin(line, name)) {
             enabled = 1;
             break;
         }
@@ -294,9 +323,9 @@ static int plugin_is_enabled_in_ini(const char *name) {
     return enabled;
 }
 
-void plugins_append_json(char *buf, size_t cap, size_t *off) {
+void plugins_append_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_plug_lock);
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     DIR *d = opendir(GH_PLUGINS_DIR);
     int added = 0;
     if (d) {
@@ -306,8 +335,8 @@ void plugins_append_json(char *buf, size_t cap, size_t *off) {
             int en = plugin_is_enabled_in_ini(ent->d_name);
             char esc[128];
             json_escape(ent->d_name, esc, sizeof(esc));
-            appendf(buf, cap, off, "%s{\"name\":\"%s\",\"enabled\":%s}",
-                    added > 0 ? "," : "", esc, en ? "true" : "false");
+            sb_appendf(sb, "%s{\"name\":\"%s\",\"enabled\":%s}",
+                       added > 0 ? "," : "", esc, en ? "true" : "false");
             added++;
         }
         closedir(d);
@@ -316,13 +345,13 @@ void plugins_append_json(char *buf, size_t cap, size_t *off) {
     if (added == 0) {
         int en1 = plugin_is_enabled_in_ini("fps_counter.prx");
         int en2 = plugin_is_enabled_in_ini("game_patch.prx");
-        appendf(buf, cap, off,
-                "{\"name\":\"fps_counter.prx\",\"enabled\":%s},"
-                "{\"name\":\"game_patch.prx\",\"enabled\":%s}",
-                en1 ? "true" : "false", en2 ? "true" : "false");
+        sb_appendf(sb,
+                   "{\"name\":\"fps_counter.prx\",\"enabled\":%s},"
+                   "{\"name\":\"game_patch.prx\",\"enabled\":%s}",
+                   en1 ? "true" : "false", en2 ? "true" : "false");
     }
 #endif
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
     pthread_mutex_unlock(&g_plug_lock);
 }
 
@@ -334,21 +363,37 @@ int plugins_set_enabled(const char *name, int enabled) {
     mkdir("/data/GoldHEN", 0755);
     mkdir(GH_PLUGINS_DIR, 0755);
 #endif
-    char lines[64][256];
+    char **lines = NULL;
     int count = 0;
+    int cap = 0;
     int has_default = 0;
 
     FILE *fp = fopen(GH_PLUGINS_INI, "r");
     if (fp) {
-        while (count < 63 && fgets(lines[count], sizeof(lines[count]), fp)) {
-            if (strncmp(lines[count], "[default]", 9) == 0) has_default = 1;
+        char buf[256];
+        while (count < MAX_INI_LINES && fgets(buf, sizeof(buf), fp)) {
+            if (count >= cap) {
+                int new_cap = cap ? cap * 2 : 64;
+                if (new_cap > MAX_INI_LINES) new_cap = MAX_INI_LINES;
+                char **grown = realloc(lines, (size_t)new_cap * sizeof(char *));
+                if (!grown) break;
+                lines = grown;
+                cap = new_cap;
+            }
+            lines[count] = strdup(buf);
+            if (!lines[count]) break;
+            if (strncmp(buf, "[default]", 9) == 0) has_default = 1;
             count++;
         }
         fclose(fp);
     }
 
-    FILE *out = fopen(GH_PLUGINS_INI, "w");
+    char tmp_ini[256];
+    snprintf(tmp_ini, sizeof(tmp_ini), "%s.orbistmp", GH_PLUGINS_INI);
+    FILE *out = fopen(tmp_ini, "w");
     if (!out) {
+        for (int i = 0; i < count; i++) free(lines[i]);
+        free(lines);
         pthread_mutex_unlock(&g_plug_lock);
         return -1;
     }
@@ -360,29 +405,46 @@ int plugins_set_enabled(const char *name, int enabled) {
     snprintf(target_line, sizeof(target_line), "%s/%s\n", GH_PLUGINS_DIR, name);
 #endif
 
+    int wrote = 0;
     if (!has_default) {
         fprintf(out, "[default]\n");
-        if (enabled) fprintf(out, "%s", target_line);
+        if (enabled) {
+            fprintf(out, "%s", target_line);
+            wrote = 1;
+        }
     }
 
-    int wrote = 0;
+    int last_ended_nl = 1;
     for (int i = 0; i < count; i++) {
-        if (strstr(lines[i], name) != NULL) {
+        if (ini_line_matches_plugin(lines[i], name)) {
             if (enabled && !wrote) {
+                if (!last_ended_nl) fputc('\n', out);
                 fprintf(out, "%s", target_line);
                 wrote = 1;
+                last_ended_nl = 1;
             }
             continue;
         }
-        fprintf(out, "%s", lines[i]);
-        if (strncmp(lines[i], "[default]", 9) == 0 && enabled && !wrote) {
-            /* keep existing lines, will append if not found */
-        }
+        fputs(lines[i], out);
+        size_t l = strlen(lines[i]);
+        last_ended_nl = (l > 0 && lines[i][l - 1] == '\n');
     }
     if (has_default && enabled && !wrote) {
+        if (!last_ended_nl) fputc('\n', out);
         fprintf(out, "%s", target_line);
     }
-    fclose(out);
+
+    int flush_err = (fflush(out) != 0);
+    int close_err = (fclose(out) != 0);
+    int io_err = flush_err || close_err;
+    for (int i = 0; i < count; i++) free(lines[i]);
+    free(lines);
+
+    if (io_err || rename(tmp_ini, GH_PLUGINS_INI) != 0) {
+        unlink(tmp_ini);
+        pthread_mutex_unlock(&g_plug_lock);
+        return -1;
+    }
     pthread_mutex_unlock(&g_plug_lock);
 
     orbis_log_add("PLUGIN", "%s: %s", name, enabled ? "ativado" : "desativado");

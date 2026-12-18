@@ -101,7 +101,7 @@ static void read_pkg_meta(const char *path, char *content_id, size_t cid_len, ch
     }
 }
 
-static void scan_pkg_dir(const char *dir_path, char *buf, size_t cap, size_t *off, int *added) {
+static void scan_pkg_dir(const char *dir_path, strbuf_t *sb, int *added) {
     DIR *d = opendir(dir_path);
     if (!d) return;
 
@@ -124,41 +124,41 @@ static void scan_pkg_dir(const char *dir_path, char *buf, size_t cap, size_t *of
         json_escape(cid, esc_cid, sizeof(esc_cid));
         json_escape(tid, esc_tid, sizeof(esc_tid));
 
-        appendf(buf, cap, off,
-                "%s{\"name\":\"%s\",\"path\":\"%s\",\"content_id\":\"%s\",\"title_id\":\"%s\",\"size\":%zu}",
-                *added > 0 ? "," : "",
-                esc_name, esc_path, esc_cid, esc_tid, (size_t)st.st_size);
+        sb_appendf(sb,
+                   "%s{\"name\":\"%s\",\"path\":\"%s\",\"content_id\":\"%s\",\"title_id\":\"%s\",\"size\":%zu}",
+                   *added > 0 ? "," : "",
+                   esc_name, esc_path, esc_cid, esc_tid, (size_t)st.st_size);
         (*added)++;
     }
     closedir(d);
 }
 
-void pkg_mgr_append_json(char *buf, size_t cap, size_t *off) {
-    appendf(buf, cap, off, "[");
+void pkg_mgr_append_json(strbuf_t *sb) {
+    sb_appendf(sb, "[");
     int added = 0;
 #ifdef HOST_SIM
-    scan_pkg_dir(".", buf, cap, off, &added);
+    scan_pkg_dir(".", sb, &added);
 #else
-    scan_pkg_dir("/data", buf, cap, off, &added);
-    scan_pkg_dir("/data/pkg", buf, cap, off, &added);
-    scan_pkg_dir("/mnt/usb0", buf, cap, off, &added);
-    scan_pkg_dir("/mnt/usb1", buf, cap, off, &added);
+    scan_pkg_dir("/data", sb, &added);
+    scan_pkg_dir("/data/pkg", sb, &added);
+    scan_pkg_dir("/mnt/usb0", sb, &added);
+    scan_pkg_dir("/mnt/usb1", sb, &added);
 #endif
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 }
 
-void pkg_mgr_append_job_json(char *buf, size_t cap, size_t *off) {
+void pkg_mgr_append_job_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_pkg_lock);
     char esc_p[512];
     json_escape(g_job_path, esc_p, sizeof(esc_p));
-    appendf(buf, cap, off, "{\"state\":\"%s\",\"path\":\"%s\",\"post\":\"%s\",\"auto_delete\":%s,\"code\":\"0x%08x\",\"queue\":[",
-            g_job_state, esc_p, g_job_post, g_auto_delete ? "true" : "false", (unsigned int)g_job_code);
+    sb_appendf(sb, "{\"state\":\"%s\",\"path\":\"%s\",\"post\":\"%s\",\"auto_delete\":%s,\"code\":\"0x%08x\",\"queue\":[",
+               g_job_state, esc_p, g_job_post, g_auto_delete ? "true" : "false", (unsigned int)g_job_code);
     for (int i = 0; i < g_q_count; i++) {
         char esc_q[512];
         json_escape(g_pkg_queue[i], esc_q, sizeof(esc_q));
-        appendf(buf, cap, off, "%s\"%s\"", i > 0 ? "," : "", esc_q);
+        sb_appendf(sb, "%s\"%s\"", i > 0 ? "," : "", esc_q);
     }
-    appendf(buf, cap, off, "]}");
+    sb_appendf(sb, "]}");
     pthread_mutex_unlock(&g_pkg_lock);
 }
 
@@ -311,7 +311,7 @@ int pkg_mgr_install_async(const char *path, const char *post_action) {
 
 int pkg_mgr_uninstall(const char *title_id, int *err_code) {
     if (err_code) *err_code = 0;
-    if (!title_id || strlen(title_id) != 9) return -1;
+    if (!is_valid_title_id(title_id, 9, 9)) return -1;
 
 #ifdef HOST_SIM
     orbis_log_add("PKG", "Desinstalacao simulada: %s", title_id);

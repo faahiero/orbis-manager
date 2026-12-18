@@ -1,10 +1,10 @@
 #ifndef ORBIS_PKG_MGR_H
 #define ORBIS_PKG_MGR_H
 
-#include <stddef.h>
+#include "orbis_common.h"
 
-void pkg_mgr_append_json(char *buf, size_t cap, size_t *off);
-void pkg_mgr_append_job_json(char *buf, size_t cap, size_t *off);
+void pkg_mgr_append_json(strbuf_t *sb);
+void pkg_mgr_append_job_json(strbuf_t *sb);
 int  pkg_mgr_install_async(const char *path, const char *post_action);
 int  pkg_mgr_set_post_action(const char *post_action);
 void pkg_mgr_set_auto_delete(int enabled);

@@ -6,7 +6,12 @@
 #include <sys/socket.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/statvfs.h>
+#include <mntent.h>
+#else
 #include <sys/sysctl.h>
+#endif
 #ifndef HOST_SIM
 #include <sys/user.h>
 #endif
@@ -65,9 +70,14 @@ static uint16_t rd_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-static void parse_param_sfo(const char *path, char *title_out, size_t title_len, char *ver_out, size_t ver_len) {
+static void parse_param_sfo(const char *path, char *title_out, size_t title_len,
+                            char *ver_out, size_t ver_len,
+                            char *cat_out, size_t cat_len,
+                            char *fw_out, size_t fw_len) {
     snprintf(title_out, title_len, "Unknown");
     snprintf(ver_out, ver_len, "1.00");
+    if (cat_out && cat_len > 0) cat_out[0] = '\0';
+    if (fw_out && fw_len > 0) fw_out[0] = '\0';
 
     FILE *fp = fopen(path, "rb");
     if (!fp) return;
@@ -90,15 +100,30 @@ static void parse_param_sfo(const char *path, char *title_out, size_t title_len,
         uint32_t v_len = rd_le32(buf + ent + 4);
         uint32_t v_rel = rd_le32(buf + ent + 12);
 
-        if (key_off + k_rel >= n || val_off + v_rel >= n) continue;
-        const char *key = (const char *)(buf + key_off + k_rel);
-        const char *val = (const char *)(buf + val_off + v_rel);
+        size_t k_pos = (size_t)key_off + (size_t)k_rel;
+        size_t v_pos = (size_t)val_off + (size_t)v_rel;
+        if (k_pos >= n || v_pos >= n) continue;
 
-        if (fmt == 0x0204 && v_len > 0 && val_off + v_rel + v_len <= n) {
+        /* Ensure key string is null-terminated within buffer bounds */
+        if (memchr(buf + k_pos, '\0', n - k_pos) == NULL) continue;
+        const char *key = (const char *)(buf + k_pos);
+        const char *val = (const char *)(buf + v_pos);
+
+        if (fmt == 0x0204 && v_len > 0 && v_len <= n - v_pos) {
             if (strcmp(key, "TITLE") == 0) {
                 snprintf(title_out, title_len, "%.*s", (int)v_len, val);
             } else if (strcmp(key, "APP_VER") == 0 || strcmp(key, "VERSION") == 0) {
                 snprintf(ver_out, ver_len, "%.*s", (int)v_len, val);
+            } else if (cat_out && cat_len > 0 && strcmp(key, "CATEGORY") == 0) {
+                snprintf(cat_out, cat_len, "%.*s", (int)v_len, val);
+            }
+        } else if (fw_out && fw_len > 0 && fmt == 0x0404 && v_len >= 4 && v_pos + 4 <= n &&
+                   strcmp(key, "SYSTEM_VER") == 0) {
+            uint32_t raw = rd_le32(buf + v_pos);
+            uint32_t maj = (raw >> 24) & 0xFFu;
+            uint32_t min = (raw >> 16) & 0xFFu;
+            if (raw > 0) {
+                snprintf(fw_out, fw_len, "%x.%02x", maj, min);
             }
         }
     }
@@ -114,9 +139,9 @@ void sys_get_local_ip(char *out, size_t out_len) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
         if (ifa->ifa_flags & IFF_LOOPBACK) continue;
         struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
-        const char *ip = inet_ntoa(sa->sin_addr);
-        if (ip && strcmp(ip, "0.0.0.0") != 0) {
-            snprintf(out, out_len, "%s", ip);
+        char ip_buf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &sa->sin_addr, ip_buf, sizeof(ip_buf)) && strcmp(ip_buf, "0.0.0.0") != 0) {
+            snprintf(out, out_len, "%s", ip_buf);
             break;
         }
     }
@@ -125,14 +150,49 @@ void sys_get_local_ip(char *out, size_t out_len) {
 
 static pthread_mutex_t g_mnt_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void sys_append_disks_json(char *buf, size_t cap, size_t *off) {
+void sys_append_disks_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_mnt_lock);
-    struct statfs *mnt = NULL;
-    int nitems = getmntinfo(&mnt, MNT_WAIT);
     int added = 0;
     double div_gb = 1024.0 * 1024.0 * 1024.0;
 
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
+#ifdef __linux__
+    FILE *mtab = setmntent("/proc/mounts", "r");
+    if (mtab) {
+        struct mntent *ent;
+        while ((ent = getmntent(mtab)) != NULL && added < MAX_DISKS) {
+            if (strcmp(ent->mnt_type, "proc") == 0 || strcmp(ent->mnt_type, "sysfs") == 0 ||
+                strcmp(ent->mnt_type, "devtmpfs") == 0 || strcmp(ent->mnt_type, "tmpfs") == 0 ||
+                strcmp(ent->mnt_type, "devpts") == 0 || strcmp(ent->mnt_type, "cgroup2") == 0 ||
+                strcmp(ent->mnt_type, "overlay") == 0 || strcmp(ent->mnt_type, "squashfs") == 0) {
+                continue;
+            }
+            struct statvfs vfs;
+            if (statvfs(ent->mnt_dir, &vfs) != 0 || vfs.f_blocks == 0) continue;
+            double total_gb = ((double)vfs.f_blocks * (double)vfs.f_frsize) / div_gb;
+            double free_gb  = ((double)vfs.f_bavail * (double)vfs.f_frsize) / div_gb;
+            if (total_gb < 0.05) continue;
+            if (free_gb < 0.0) free_gb = 0.0;
+            double used_pct = ((total_gb - free_gb) / total_gb) * 100.0;
+            if (used_pct < 0.0) used_pct = 0.0;
+            if (used_pct > 100.0) used_pct = 100.0;
+
+            char esc_mount[128], esc_fs[32];
+            json_escape(ent->mnt_dir, esc_mount, sizeof(esc_mount));
+            json_escape(ent->mnt_type, esc_fs, sizeof(esc_fs));
+            sb_appendf(
+                sb,
+                "%s{\"mount\":\"%s\",\"fs\":\"%s\",\"free_gb\":%.2f,\"total_gb\":%.2f,\"used_pct\":%.1f}",
+                added > 0 ? "," : "",
+                esc_mount, esc_fs, free_gb, total_gb, used_pct
+            );
+            added++;
+        }
+        endmntent(mtab);
+    }
+#else
+    struct statfs *mnt = NULL;
+    int nitems = getmntinfo(&mnt, MNT_WAIT);
     for (int i = 0; i < nitems && added < MAX_DISKS; i++) {
         if (mnt[i].f_blocks == 0) continue;
         if (strcmp(mnt[i].f_fstypename, "devfs") == 0 ||
@@ -141,25 +201,30 @@ void sys_append_disks_json(char *buf, size_t cap, size_t *off) {
         double total_gb = ((double)mnt[i].f_blocks * (double)mnt[i].f_bsize) / div_gb;
         double free_gb  = ((double)mnt[i].f_bavail * (double)mnt[i].f_bsize) / div_gb;
         if (total_gb < 0.05) continue;
+        if (free_gb < 0.0) free_gb = 0.0;
 
         double used_pct = ((total_gb - free_gb) / total_gb) * 100.0;
+        if (used_pct < 0.0) used_pct = 0.0;
+        if (used_pct > 100.0) used_pct = 100.0;
+
         char esc_mount[128], esc_fs[32];
         json_escape(mnt[i].f_mntonname, esc_mount, sizeof(esc_mount));
         json_escape(mnt[i].f_fstypename, esc_fs, sizeof(esc_fs));
 
-        appendf(
-            buf, cap, off,
+        sb_appendf(
+            sb,
             "%s{\"mount\":\"%s\",\"fs\":\"%s\",\"free_gb\":%.2f,\"total_gb\":%.2f,\"used_pct\":%.1f}",
             added > 0 ? "," : "",
             esc_mount, esc_fs, free_gb, total_gb, used_pct
         );
         added++;
     }
-    appendf(buf, cap, off, "]");
+#endif
+    sb_appendf(sb, "]");
     pthread_mutex_unlock(&g_mnt_lock);
 }
 
-void sys_append_processes_json(char *buf, size_t cap, size_t *off, char *active_title, size_t title_len, int *proc_count, double *used_mem_mb) {
+void sys_append_processes_json(strbuf_t *sb, char *active_title, size_t title_len, int *proc_count, double *used_mem_mb) {
     snprintf(active_title, title_len, "Menu / XMB");
     *proc_count = 0;
     if (used_mem_mb) *used_mem_mb = 0.0;
@@ -174,35 +239,35 @@ void sys_append_processes_json(char *buf, size_t cap, size_t *off, char *active_
     *proc_count = 4;
     if (used_mem_mb) *used_mem_mb = 2485.7;
     snprintf(active_title, title_len, "CUSA00001 (Simulado)");
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     for (int i = 0; i < 4; i++) {
-        appendf(buf, cap, off, "%s{\"pid\":%d,\"name\":\"%s\",\"title_id\":\"%s\",\"mem_mb\":%.1f}",
-                i > 0 ? "," : "", sim[i].pid, sim[i].name, sim[i].tid, sim[i].mem);
+        sb_appendf(sb, "%s{\"pid\":%d,\"name\":\"%s\",\"title_id\":\"%s\",\"mem_mb\":%.1f}",
+                   i > 0 ? "," : "", sim[i].pid, sim[i].name, sim[i].tid, sim[i].mem);
     }
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 #else
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t buf_size = 0;
     if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) {
-        appendf(buf, cap, off, "[]");
+        sb_appendf(sb, "[]");
         return;
     }
 
     void *kbuf = malloc(buf_size);
     if (!kbuf) {
-        appendf(buf, cap, off, "[]");
+        sb_appendf(sb, "[]");
         return;
     }
     if (sysctl(mib, 4, kbuf, &buf_size, NULL, 0) != 0) {
         free(kbuf);
-        appendf(buf, cap, off, "[]");
+        sb_appendf(sb, "[]");
         return;
     }
 
     proc_entry_t *list = calloc(MAX_PROCS, sizeof(proc_entry_t));
     if (!list) {
         free(kbuf);
-        appendf(buf, cap, off, "[]");
+        sb_appendf(sb, "[]");
         return;
     }
 
@@ -236,31 +301,31 @@ void sys_append_processes_json(char *buf, size_t cap, size_t *off, char *active_
 
     qsort(list, (size_t)count, sizeof(proc_entry_t), cmp_proc_desc);
     int limit = count < TOP_PROCS ? count : TOP_PROCS;
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     for (int i = 0; i < limit; i++) {
         char esc_n[64], esc_t[32];
         json_escape(list[i].name, esc_n, sizeof(esc_n));
         json_escape(list[i].title_id, esc_t, sizeof(esc_t));
-        appendf(buf, cap, off, "%s{\"pid\":%d,\"name\":\"%s\",\"title_id\":\"%s\",\"mem_mb\":%.1f}",
-                i > 0 ? "," : "", list[i].pid, esc_n, esc_t, list[i].mem_mb);
+        sb_appendf(sb, "%s{\"pid\":%d,\"name\":\"%s\",\"title_id\":\"%s\",\"mem_mb\":%.1f}",
+                   i > 0 ? "," : "", list[i].pid, esc_n, esc_t, list[i].mem_mb);
     }
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 
     free(list);
     free(kbuf);
 #endif
 }
 
-void sys_append_apps_json(char *buf, size_t cap, size_t *off) {
+void sys_append_apps_json(strbuf_t *sb) {
 #ifdef HOST_SIM
-    appendf(buf, cap, off,
-            "[{\"title_id\":\"CUSA00001\",\"title\":\"Jogo Demo PS4 Slim\",\"version\":\"01.05\",\"path\":\"/user/app/CUSA00001\"},"
-            "{\"title_id\":\"NPXS20001\",\"title\":\"Orbis Homebrew\",\"version\":\"01.00\",\"path\":\"/user/app/NPXS20001\"}]");
+    sb_appendf(sb,
+               "[{\"title_id\":\"CUSA00001\",\"title\":\"Jogo Demo PS4 Slim\",\"version\":\"01.05\",\"category\":\"gd\",\"min_fw\":\"5.05\",\"path\":\"/user/app/CUSA00001\"},"
+               "{\"title_id\":\"NPXS20001\",\"title\":\"Orbis Homebrew\",\"version\":\"01.00\",\"category\":\"gd\",\"min_fw\":\"5.05\",\"path\":\"/user/app/NPXS20001\"}]");
 #else
     DIR *dir = opendir("/user/app");
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     if (!dir) {
-        appendf(buf, cap, off, "]");
+        sb_appendf(sb, "]");
         return;
     }
 
@@ -268,29 +333,33 @@ void sys_append_apps_json(char *buf, size_t cap, size_t *off) {
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL && added < MAX_APPS) {
         if (ent->d_name[0] == '.') continue;
-        char sfo[256], title[128], ver[32], app_path[256];
+        char sfo[256], title[128], ver[32], cat[16], min_fw[16], app_path[256];
         snprintf(app_path, sizeof(app_path), "/user/app/%s", ent->d_name);
         snprintf(sfo, sizeof(sfo), "/user/app/%s/sce_sys/param.sfo", ent->d_name);
         if (access(sfo, R_OK) != 0) {
             snprintf(sfo, sizeof(sfo), "/system_data/priv/appmeta/%s/param.sfo", ent->d_name);
         }
-        parse_param_sfo(sfo, title, sizeof(title), ver, sizeof(ver));
+        parse_param_sfo(sfo, title, sizeof(title), ver, sizeof(ver), cat, sizeof(cat), min_fw, sizeof(min_fw));
 
-        char esc_tid[32], esc_title[256], esc_ver[64];
+        char esc_tid[32], esc_title[256], esc_ver[64], esc_cat[32], esc_fw[32], esc_path[512];
         json_escape(ent->d_name, esc_tid, sizeof(esc_tid));
         json_escape(title, esc_title, sizeof(esc_title));
         json_escape(ver, esc_ver, sizeof(esc_ver));
-        appendf(buf, cap, off,
-                "%s{\"title_id\":\"%s\",\"title\":\"%s\",\"version\":\"%s\",\"path\":\"%s\"}",
-                added > 0 ? "," : "", esc_tid, esc_title, esc_ver, app_path);
+        json_escape(cat[0] ? cat : "gd", esc_cat, sizeof(esc_cat));
+        json_escape(min_fw, esc_fw, sizeof(esc_fw));
+        json_escape(app_path, esc_path, sizeof(esc_path));
+        sb_appendf(sb,
+                   "%s{\"title_id\":\"%s\",\"title\":\"%s\",\"version\":\"%s\",\"category\":\"%s\",\"min_fw\":\"%s\",\"path\":\"%s\"}",
+                   added > 0 ? "," : "", esc_tid, esc_title, esc_ver, esc_cat, esc_fw, esc_path);
         added++;
     }
     closedir(dir);
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 #endif
 }
 
-static void scan_media_dir(const char *dir_path, char *buf, size_t cap, size_t *off, int *added) {
+static void scan_media_dir(const char *dir_path, strbuf_t *sb, int *added, int depth) {
+    if (depth > 8) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *ent;
@@ -299,9 +368,10 @@ static void scan_media_dir(const char *dir_path, char *buf, size_t cap, size_t *
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
         struct stat st;
-        if (stat(full, &st) != 0) continue;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            scan_media_dir(full, buf, cap, off, added);
+            scan_media_dir(full, sb, added, depth + 1);
             continue;
         }
         const char *ext = strrchr(ent->d_name, '.');
@@ -313,24 +383,24 @@ static void scan_media_dir(const char *dir_path, char *buf, size_t cap, size_t *
         char esc_name[128], esc_path[512];
         json_escape(ent->d_name, esc_name, sizeof(esc_name));
         json_escape(full, esc_path, sizeof(esc_path));
-        appendf(buf, cap, off,
-                "%s{\"name\":\"%s\",\"path\":\"%s\",\"type\":\"%s\",\"size\":%zu}",
-                *added > 0 ? "," : "", esc_name, esc_path, is_img ? "image" : "video", (size_t)st.st_size);
+        sb_appendf(sb,
+                   "%s{\"name\":\"%s\",\"path\":\"%s\",\"type\":\"%s\",\"size\":%zu}",
+                   *added > 0 ? "," : "", esc_name, esc_path, is_img ? "image" : "video", (size_t)st.st_size);
         (*added)++;
     }
     closedir(d);
 }
 
-void sys_append_media_json(char *buf, size_t cap, size_t *off) {
-    appendf(buf, cap, off, "[");
+void sys_append_media_json(strbuf_t *sb) {
+    sb_appendf(sb, "[");
     int added = 0;
 #ifdef HOST_SIM
-    scan_media_dir(".", buf, cap, off, &added);
+    scan_media_dir(".", sb, &added, 0);
 #else
-    scan_media_dir("/user/av_contents/photo", buf, cap, off, &added);
-    scan_media_dir("/user/av_contents/video", buf, cap, off, &added);
+    scan_media_dir("/user/av_contents/photo", sb, &added, 0);
+    scan_media_dir("/user/av_contents/video", sb, &added, 0);
 #endif
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 }
 
 #ifndef HOST_SIM
@@ -338,15 +408,15 @@ static void resolve_user_name(const char *hex_id, char *out, size_t out_len);
 static void resolve_title_name(const char *user_hex, const char *title_id, char *out, size_t out_len);
 #endif
 
-void sys_append_saves_json(char *buf, size_t cap, size_t *off) {
-    appendf(buf, cap, off, "[");
+void sys_append_saves_json(strbuf_t *sb) {
+    sb_appendf(sb, "[");
 #ifdef HOST_SIM
-    appendf(buf, cap, off,
-            "{\"user\":\"10000000\",\"user_name\":\"Usuario1\",\"title_id\":\"CUSA00001\",\"title\":\"Jogo Demo PS4 Slim\",\"path\":\"/user/home/10000000/savedata/CUSA00001\"}");
+    sb_appendf(sb,
+               "{\"user\":\"10000000\",\"user_name\":\"Usuario1\",\"title_id\":\"CUSA00001\",\"title\":\"Jogo Demo PS4 Slim\",\"path\":\"/user/home/10000000/savedata/CUSA00001\"}");
 #else
     DIR *hd = opendir("/user/home");
     if (!hd) {
-        appendf(buf, cap, off, "]");
+        sb_appendf(sb, "]");
         return;
     }
     int added = 0;
@@ -370,16 +440,16 @@ void sys_append_saves_json(char *buf, size_t cap, size_t *off) {
             json_escape(s->d_name, esc_t, sizeof(esc_t));
             json_escape(tname, esc_tn, sizeof(esc_tn));
             json_escape(full, esc_p, sizeof(esc_p));
-            appendf(buf, cap, off,
-                    "%s{\"user\":\"%s\",\"user_name\":\"%s\",\"title_id\":\"%s\",\"title\":\"%s\",\"path\":\"%s\"}",
-                    added > 0 ? "," : "", esc_u, esc_un, esc_t, esc_tn, esc_p);
+            sb_appendf(sb,
+                       "%s{\"user\":\"%s\",\"user_name\":\"%s\",\"title_id\":\"%s\",\"title\":\"%s\",\"path\":\"%s\"}",
+                       added > 0 ? "," : "", esc_u, esc_un, esc_t, esc_tn, esc_p);
             added++;
         }
         closedir(sd);
     }
     closedir(hd);
 #endif
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
 }
 
 void sys_get_active_title(char *out, size_t out_len) {
@@ -424,6 +494,7 @@ typedef struct {
 static int (*p_sceLncUtilInitialize)(void) = NULL;
 static int (*p_sceLncUtilLaunchApp)(const char *titleId, const char *args, lnc_app_param_t *param) = NULL;
 static int (*p_sceLncUtilKillApp)(uint32_t appId) = NULL;
+static int (*p_sceUserServiceGetForegroundUser)(uint32_t *userId) = NULL;
 
 static pthread_mutex_t g_svc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_lnc_init = 0;
@@ -437,6 +508,10 @@ static void ensure_lnc_service(void) {
             p_sceLncUtilLaunchApp = dlsym(h, "sceLncUtilLaunchApp");
             p_sceLncUtilKillApp = dlsym(h, "sceLncUtilKillApp");
             if (p_sceLncUtilInitialize) p_sceLncUtilInitialize();
+        }
+        void *hu = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_LAZY);
+        if (hu) {
+            p_sceUserServiceGetForegroundUser = dlsym(hu, "sceUserServiceGetForegroundUser");
         }
         g_lnc_init = 1;
     }
@@ -474,12 +549,12 @@ static void resolve_title_name(const char *user_hex, const char *title_id, char 
     };
     for (int i = 0; i < 3; i++) {
         snprintf(sfo, sizeof(sfo), fmt[i], title_id);
-        parse_param_sfo(sfo, out, out_len, ver, sizeof(ver));
+        parse_param_sfo(sfo, out, out_len, ver, sizeof(ver), NULL, 0, NULL, 0);
         if (strcmp(out, "Unknown") != 0 && out[0] != '\0') return;
     }
     if (user_hex && user_hex[0] != '\0') {
         snprintf(sfo, sizeof(sfo), "/user/home/%s/savedata_meta/user/%s/param.sfo", user_hex, title_id);
-        parse_param_sfo(sfo, out, out_len, ver, sizeof(ver));
+        parse_param_sfo(sfo, out, out_len, ver, sizeof(ver), NULL, 0, NULL, 0);
         if (strcmp(out, "Unknown") != 0 && out[0] != '\0') return;
     }
     snprintf(out, out_len, "%s", title_id);
@@ -488,13 +563,19 @@ static void resolve_title_name(const char *user_hex, const char *title_id, char 
 
 int sys_launch_app(const char *title_id, int *err_code) {
     if (err_code) *err_code = 0;
-    if (!title_id || strlen(title_id) != 9) return -1;
+    if (!is_valid_title_id(title_id, 9, 9)) return -1;
 #ifdef HOST_SIM
     orbis_log_add("APP", "Abrindo app (simulado): %s", title_id);
     return 0;
 #else
     ensure_lnc_service();
     uint32_t uid = 0x10000000;
+    if (p_sceUserServiceGetForegroundUser) {
+        uint32_t fg = 0;
+        if (p_sceUserServiceGetForegroundUser(&fg) == 0 && fg != 0) {
+            uid = fg;
+        }
+    }
     lnc_app_param_t param;
     memset(&param, 0, sizeof(param));
     param.size = sizeof(param);
@@ -512,7 +593,7 @@ int sys_launch_app(const char *title_id, int *err_code) {
 
 int sys_kill_app(const char *title_id, int *err_code) {
     if (err_code) *err_code = 0;
-    if (!title_id || strlen(title_id) != 9) return -1;
+    if (!is_valid_title_id(title_id, 9, 9)) return -1;
 #ifdef HOST_SIM
     orbis_log_add("APP", "Fechando app (simulado): %s", title_id);
     return 0;
@@ -611,39 +692,32 @@ int sys_eject_usb(const char *mount_point, char *err_out, size_t err_len) {
 #endif
 }
 
-void sys_append_klog_json(char *buf, size_t cap, size_t *off) {
+void sys_append_klog_json(strbuf_t *sb) {
 #ifdef HOST_SIM
-    appendf(buf, cap, off, "\"[klog simulado] OrbisOS kernel log ativo.\\n\"");
+    sb_appendf(sb, "\"[klog simulado] OrbisOS kernel log ativo.\\n\"");
 #else
     int fd = open("/dev/klog", O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
-        appendf(buf, cap, off, "\"/dev/klog indisponivel neste ambiente\"");
+        sb_appendf(sb, "\"/dev/klog indisponivel neste ambiente\"");
         return;
     }
     char raw[4096];
     ssize_t n = read(fd, raw, sizeof(raw) - 1);
     close(fd);
     if (n <= 0) {
-        appendf(buf, cap, off, "\"Sem novas mensagens no /dev/klog\"");
+        sb_appendf(sb, "\"Sem novas mensagens no /dev/klog\"");
         return;
     }
     raw[n] = '\0';
     char esc[8192];
-    size_t j = 0;
-    for (ssize_t i = 0; i < n && j + 4 < sizeof(esc); i++) {
-        unsigned char c = (unsigned char)raw[i];
-        if (c == '"' || c == '\\') { esc[j++] = '\\'; esc[j++] = (char)c; }
-        else if (c == '\n') { esc[j++] = '\\'; esc[j++] = 'n'; }
-        else if (c == '\r') { /* skip */ }
-        else if (c >= 0x20) { esc[j++] = (char)c; }
-    }
-    esc[j] = '\0';
-    appendf(buf, cap, off, "\"%s\"", esc);
+    json_escape(raw, esc, sizeof(esc));
+    sb_appendf(sb, "\"%s\"", esc);
 #endif
 }
 
 #ifndef HOST_SIM
-static int copy_dir_stream(const char *src_dir, const char *dst_dir) {
+static int copy_dir_stream(const char *src_dir, const char *dst_dir, int depth) {
+    if (depth > 8) return 0;
     mkdir(dst_dir, 0755);
     DIR *d = opendir(src_dir);
     if (!d) return -1;
@@ -658,9 +732,10 @@ static int copy_dir_stream(const char *src_dir, const char *dst_dir) {
         snprintf(s_full, sizeof(s_full), "%s/%s", src_dir, ent->d_name);
         snprintf(d_full, sizeof(d_full), "%s/%s", dst_dir, ent->d_name);
         struct stat st;
-        if (stat(s_full, &st) != 0) continue;
+        if (lstat(s_full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (copy_dir_stream(s_full, d_full) > 0) copied++;
+            int sub = copy_dir_stream(s_full, d_full, depth + 1);
+            if (sub > 0) copied += sub;
             continue;
         }
         FILE *in = fopen(s_full, "rb");
@@ -682,7 +757,7 @@ static int copy_dir_stream(const char *src_dir, const char *dst_dir) {
 #endif
 
 int sys_backup_save_title(const char *title_id) {
-    if (!title_id || strncmp(title_id, "CUSA", 4) != 0) return -1;
+    if (!is_valid_title_id(title_id, 9, 9) || strncmp(title_id, "CUSA", 4) != 0) return -1;
 #ifdef HOST_SIM
     orbis_log_add("SAVE", "Backup automatico de save (simulado): %s", title_id);
     orbis_notify("Backup automatico de save concluido");
@@ -697,18 +772,20 @@ int sys_backup_save_title(const char *title_id) {
     struct dirent *u;
     while ((u = readdir(hd)) != NULL) {
         if (u->d_name[0] == '.') continue;
-        char src[384], dst[384];
+        char src[384], user_dst[384], dst[384];
         snprintf(src, sizeof(src), "/user/home/%s/savedata/%s", u->d_name, title_id);
         if (access(src, R_OK) != 0) continue;
-        snprintf(dst, sizeof(dst), "/data/orbismgr/backups/%s", title_id);
-        int c = copy_dir_stream(src, dst);
+        snprintf(user_dst, sizeof(user_dst), "/data/orbismgr/backups/%s", u->d_name);
+        mkdir(user_dst, 0755);
+        snprintf(dst, sizeof(dst), "%s/%s", user_dst, title_id);
+        int c = copy_dir_stream(src, dst, 0);
         if (c > 0) total += c;
     }
     closedir(hd);
     if (total > 0) {
         orbis_log_add("SAVE", "Backup automatico salvo: %s (%d arquivos)", title_id, total);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Save salvo em /data/orbismgr/backups/%s", title_id);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Save salvo em /data/orbismgr/backups/*/%s", title_id);
         orbis_notify(msg);
     }
     return total > 0 ? 0 : -1;
