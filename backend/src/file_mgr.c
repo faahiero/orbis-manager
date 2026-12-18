@@ -5,15 +5,19 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_ENTRIES 256
+#define MAX_ENTRIES   256
+#define MAX_ZIP_ITEMS 512
+#define MAX_ZIP_DEPTH 16
 
 #ifdef HOST_SIM
-#define DEFAULT_BROWSE_PATH "."
+#define DEFAULT_BROWSE_PATH "/data"
 #else
 #define DEFAULT_BROWSE_PATH "/data"
 #endif
@@ -42,41 +46,280 @@ static int has_dotdot_segment(const char *path) {
     return 0;
 }
 
+#ifdef HOST_SIM
+static pthread_mutex_t g_root_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_host_root[PATH_MAX] = "";
+
+static const char *get_host_root(void) {
+    pthread_mutex_lock(&g_root_lock);
+    if (g_host_root[0] == '\0') {
+        const char *env_root = getenv("ORBIS_ROOT");
+        if (env_root && realpath(env_root, g_host_root)) {
+            /* OK: use ORBIS_ROOT env var */
+        } else {
+            /* Fallback: directory of the binary */
+            ssize_t len = readlink("/proc/self/exe", g_host_root, sizeof(g_host_root) - 1);
+            if (len > 0) {
+                g_host_root[len] = '\0';
+                char *slash = strrchr(g_host_root, '/');
+                if (slash) *slash = '\0';
+            } else if (!getcwd(g_host_root, sizeof(g_host_root))) {
+                snprintf(g_host_root, sizeof(g_host_root), "/tmp/orbismgr");
+            }
+        }
+        /* Ensure data subdirectory exists as default browse path */
+        char data_path[PATH_MAX];
+        snprintf(data_path, sizeof(data_path), "%s/data", g_host_root);
+        mkdir(data_path, 0755);
+    }
+    pthread_mutex_unlock(&g_root_lock);
+    return g_host_root;
+}
+
+static int is_under_dir(const char *path, const char *root) {
+    size_t rlen = strlen(root);
+    if (rlen == 0) return 0;
+    if (strncmp(path, root, rlen) != 0) return 0;
+    /* Path must be exactly root, or root/... (with trailing slash separator) */
+    /* If root already ends with '/', then path[rlen] can be anything (or \0) */
+    if (root[rlen - 1] == '/') {
+        return 1; /* prefix matches, and root ends with / so any continuation is under */
+    }
+    /* If root doesn't end with '/', path[rlen] must be '/' or '\0' */
+    return path[rlen] == '\0' || path[rlen] == '/';
+}
+
+/* Ensure root ends with '/' for proper prefix comparison */
+static void normalize_root_path(char *root) {
+    size_t len = strlen(root);
+    if (len > 0 && root[len - 1] != '/') {
+        root[len] = '/';
+        root[len + 1] = '\0';
+    }
+}
+
+/* Convert virtual path to full filesystem path for HOST_SIM */
+static void virtual_to_full_path(const char *path, char *out, size_t out_len) {
+#ifdef HOST_SIM
+    const char *root = get_host_root();
+    if (path[0] == '/') {
+        snprintf(out, out_len, "%s%s", root, path);
+    } else {
+        snprintf(out, out_len, "%s/%s", root, path);
+    }
+#else
+    snprintf(out, out_len, "%s", path);
+#endif
+}
+#else
+static int is_allowed_writable_prefix(const char *path) {
+    if (strncmp(path, "/data/", 6) == 0 && path[6] != '\0') return 1;
+    if (strncmp(path, "/user/", 6) == 0 && path[6] != '\0') return 1;
+    if (strncmp(path, "/mnt/usb", 8) == 0 &&
+        path[8] >= '0' && path[8] <= '7' &&
+        path[9] == '/' && path[10] != '\0') {
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static int is_safe_path(const char *path) {
     if (!path || path[0] == '\0') return 0;
     if (has_dotdot_segment(path)) return 0;
+
+    /* Resolve to canonical absolute path first to defeat symlink/.. tricks */
+    char resolved[PATH_MAX];
+
 #ifdef HOST_SIM
-    if (path[0] == '/' && strncmp(path, "/Users/macbookpro/Downloads/orbis-manager", 41) != 0) {
-        return 0;
+    const char *root = get_host_root();
+    char full_path[PATH_MAX];
+
+    /* For HOST_SIM, paths starting with '/' are virtual paths relative to host root */
+    if (path[0] == '/') {
+        /* Construct full path: root + path */
+        if ((strlen(root) + strlen(path) + 1) >= sizeof(full_path)) {
+            return 0;
+        }
+        snprintf(full_path, sizeof(full_path), "%s%s", root, path);
+    } else {
+        /* Relative paths - resolve relative to root */
+        if ((strlen(root) + strlen(path) + 2) >= sizeof(full_path)) {
+            return 0;
+        }
+        snprintf(full_path, sizeof(full_path), "%s/%s", root, path);
     }
-    return 1;
+
+    /* Now resolve the constructed full path */
+    if (realpath(full_path, resolved) == NULL) {
+        /* If path doesn't exist yet (e.g., for create), resolve parent */
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", full_path);
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            if (slash == parent) parent[1] = '\0';
+            else *slash = '\0';
+        } else {
+            snprintf(parent, sizeof(parent), ".");
+        }
+        if (realpath(parent, resolved) == NULL) {
+            return 0;  /* Parent doesn't exist or can't be resolved */
+        }
+    }
+
+    /* Normalize root for proper prefix comparison (ensure trailing slash) */
+    char root_norm[PATH_MAX];
+    snprintf(root_norm, sizeof(root_norm), "%s", root);
+    normalize_root_path(root_norm);
+
+    return is_under_dir(resolved, root_norm);
 #else
-    return path[0] == '/';
+    /* On PS4, paths are absolute. Resolve with realpath first. */
+    if (realpath(path, resolved) == NULL) {
+        /* If path doesn't exist yet (e.g., for create), resolve parent */
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", path);
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            if (slash == parent) parent[1] = '\0';
+            else *slash = '\0';
+        } else {
+            snprintf(parent, sizeof(parent), ".");
+        }
+        if (realpath(parent, resolved) == NULL) {
+            return 0;  /* Parent doesn't exist or can't be resolved */
+        }
+    }
+
+    /* On PS4, only allow under /data, /user, or /mnt/usbX */
+    return (strncmp(resolved, "/data/", 6) == 0 && resolved[6] != '\0') ||
+           (strcmp(resolved, "/data") == 0) ||
+           (strncmp(resolved, "/user/", 6) == 0 && resolved[6] != '\0') ||
+           (strcmp(resolved, "/user") == 0) ||
+           (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' &&
+            (resolved[9] == '\0' || resolved[9] == '/'));
 #endif
 }
 
 static int is_writable_path(const char *path) {
-    if (!is_safe_path(path)) return 0;
+    int safe = is_safe_path(path);
+    if (!safe) {
+        return 0;
+    }
+
+    /* Construct full path for HOST_SIM to check symlink and root dir */
 #ifdef HOST_SIM
-    if (path[0] == '.') return 1;
-    return strncmp(path, "/Users/macbookpro/Downloads/orbis-manager/", 42) == 0;
+    const char *root = get_host_root();
+    char full_path[PATH_MAX];
+
+    if (path[0] == '/') {
+        if ((strlen(root) + strlen(path) + 1) >= sizeof(full_path)) {
+            return 0;
+        }
+        snprintf(full_path, sizeof(full_path), "%s%s", root, path);
+    } else {
+        if ((strlen(root) + strlen(path) + 2) >= sizeof(full_path)) {
+            return 0;
+        }
+        snprintf(full_path, sizeof(full_path), "%s/%s", root, path);
+    }
+
+    /* Reject symlink target itself if it already exists */
+    struct stat lst;
+    if (lstat(full_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        return 0;
+    }
+
+    /* Don't allow writing directly to root directories */
+    char resolved[PATH_MAX];
+    if (realpath(full_path, resolved) == 0) {
+        /* Path may not exist yet - check parent */
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", full_path);
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            if (slash == parent) parent[1] = '\0';
+            else *slash = '\0';
+        } else {
+            snprintf(parent, sizeof(parent), ".");
+        }
+        if (realpath(parent, resolved) != 0 && strcmp(resolved, root) == 0) {
+            return 0;  /* Parent is root dir */
+        }
+    } else if (strcmp(resolved, root) == 0) {
+        return 0;  /* Path itself is root dir */
+    }
 #else
-    return strncmp(path, "/data/", 6) == 0 ||
-           strncmp(path, "/user/", 6) == 0 ||
-           strncmp(path, "/mnt/usb", 8) == 0;
+    /* Reject symlink target itself if it already exists */
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        return 0;
+    }
+
+    /* Don't allow writing directly to root directories */
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved) == 0) {
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", path);
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            if (slash == parent) parent[1] = '\0';
+            else *slash = '\0';
+        } else {
+            snprintf(parent, sizeof(parent), ".");
+        }
+        if (realpath(parent, resolved) != 0) {
+            if (strcmp(resolved, "/data") == 0 || strcmp(resolved, "/user") == 0 ||
+                (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' && (resolved[9] == '\0' || resolved[9] == '/'))) {
+                return 0;
+            }
+        }
+    } else {
+        if (strcmp(resolved, "/data") == 0 || strcmp(resolved, "/user") == 0 ||
+            (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' && (resolved[9] == '\0' || resolved[9] == '/'))) {
+            return 0;
+        }
+    }
 #endif
+
+    return 1;
+}
+
+static void sanitize_filename_hdr(const char *src, char *dst, size_t dst_len) {
+    if (!dst || dst_len == 0) return;
+    size_t j = 0;
+    if (src) {
+        for (size_t i = 0; src[i] != '\0' && j + 1 < dst_len; i++) {
+            unsigned char c = (unsigned char)src[i];
+            if (c < 0x20 || c == '"' || c == '\\' || c == ';') continue;
+            dst[j++] = (char)c;
+        }
+    }
+    if (j == 0) {
+        snprintf(dst, dst_len, "download");
+    } else {
+        dst[j] = '\0';
+    }
 }
 
 static const char *guess_mime(const char *path) {
     const char *ext = strrchr(path, '.');
     if (!ext) return "application/octet-stream";
+    if (strcasecmp(ext, ".html") == 0 || strcasecmp(ext, ".htm") == 0) return "text/html; charset=utf-8";
+    if (strcasecmp(ext, ".js") == 0 || strcasecmp(ext, ".mjs") == 0)  return "application/javascript; charset=utf-8";
+    if (strcasecmp(ext, ".css") == 0)  return "text/css; charset=utf-8";
+    if (strcasecmp(ext, ".svg") == 0)  return "image/svg+xml";
+    if (strcasecmp(ext, ".manifest") == 0 || strcasecmp(ext, ".appcache") == 0) return "text/cache-manifest; charset=utf-8";
     if (strcasecmp(ext, ".png") == 0)  return "image/png";
     if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0) return "image/jpeg";
     if (strcasecmp(ext, ".gif") == 0)  return "image/gif";
     if (strcasecmp(ext, ".webp") == 0) return "image/webp";
     if (strcasecmp(ext, ".mp4") == 0)  return "video/mp4";
+    if (strcasecmp(ext, ".webm") == 0) return "video/webm";
     if (strcasecmp(ext, ".txt") == 0 || strcasecmp(ext, ".log") == 0 ||
-        strcasecmp(ext, ".ini") == 0 || strcasecmp(ext, ".json") == 0) {
+        strcasecmp(ext, ".ini") == 0 || strcasecmp(ext, ".json") == 0 ||
+        strcasecmp(ext, ".md") == 0  || strcasecmp(ext, ".c") == 0 ||
+        strcasecmp(ext, ".h") == 0) {
         return "text/plain; charset=utf-8";
     }
     return "application/octet-stream";
@@ -97,6 +340,17 @@ static int64_t parse_content_length(const char *req, const char *hdr_end) {
     return -1;
 }
 
+static int send_all(int fd, const void *data, size_t len) {
+    const char *p = (const char *)data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
 void file_mgr_handle_list(int client_fd, const char *req) {
     char path[256];
     if (extract_query_param(req, "path", path, sizeof(path)) != 0 || path[0] == '\0') {
@@ -107,7 +361,10 @@ void file_mgr_handle_list(int client_fd, const char *req) {
         return;
     }
 
-    DIR *dir = opendir(path);
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
+
+    DIR *dir = opendir(full_path);
     if (!dir) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Diretorio nao encontrado\"}");
         return;
@@ -125,7 +382,7 @@ void file_mgr_handle_list(int client_fd, const char *req) {
     while ((ent = readdir(dir)) != NULL && count < MAX_ENTRIES) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char full[512];
-        snprintf(full, sizeof(full), "%s/%s", strcmp(path, "/") == 0 ? "" : path, ent->d_name);
+        snprintf(full, sizeof(full), "%s/%s", full_path, ent->d_name);
         struct stat st;
         if (stat(full, &st) != 0) continue;
 
@@ -138,9 +395,8 @@ void file_mgr_handle_list(int client_fd, const char *req) {
 
     qsort(entries, (size_t)count, sizeof(file_entry_t), cmp_entry);
 
-    size_t cap = 16384;
-    char *json = malloc(cap);
-    if (!json) {
+    strbuf_t sb;
+    if (sb_init(&sb, 4096) != 0) {
         free(entries);
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Sem memoria\"}");
         return;
@@ -148,18 +404,36 @@ void file_mgr_handle_list(int client_fd, const char *req) {
 
     char esc_path[512];
     json_escape(path, esc_path, sizeof(esc_path));
-    size_t off = 0;
-    appendf(json, cap, &off, "{\"ok\":true,\"path\":\"%s\",\"entries\":[", esc_path);
-    for (int i = 0; i < count && off + 256 < cap; i++) {
+    if (sb_appendf(&sb, "{\"ok\":true,\"path\":\"%s\",\"entries\":[", esc_path) != 0) {
+        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
+        sb_free(&sb);
+        free(entries);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
         char esc_name[256];
         json_escape(entries[i].name, esc_name, sizeof(esc_name));
-        appendf(json, cap, &off, "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%zu}",
-                i > 0 ? "," : "", esc_name, entries[i].is_dir ? "true" : "false", entries[i].size);
+        if (sb_appendf(&sb, "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%zu}",
+                   i > 0 ? "," : "", esc_name, entries[i].is_dir ? "true" : "false", entries[i].size) != 0) {
+            send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
+            sb_free(&sb);
+            free(entries);
+            return;
+        }
     }
-    appendf(json, cap, &off, "]}");
+    if (sb_appendf(&sb, "]}") != 0) {
+        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
+        sb_free(&sb);
+        free(entries);
+        return;
+    }
 
-    send_http_json(client_fd, "200 OK", json);
-    free(json);
+    if (sb_check_oom(&sb) != 0) {
+        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Sem memoria\"}");
+    } else {
+        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
+    }
+    sb_free(&sb);
     free(entries);
 }
 
@@ -172,20 +446,33 @@ void file_mgr_handle_download(int client_fd, const char *req) {
     }
     extract_query_param(req, "inline", inline_flag, sizeof(inline_flag));
 
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
+
     struct stat st;
-    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) {
+    if (stat(full_path, &st) != 0 || S_ISDIR(st.st_mode)) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Arquivo nao encontrado\"}");
         return;
     }
 
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = fopen(full_path, "rb");
     if (!fp) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Erro ao abrir arquivo\"}");
         return;
     }
 
+    /* Extend socket timeout for large file streaming (5 minutes) */
+    struct timeval tv;
+    tv.tv_sec = STREAM_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     const char *base = strrchr(path, '/');
     base = base ? (base + 1) : path;
+    char safe_base[128];
+    sanitize_filename_hdr(base, safe_base, sizeof(safe_base));
+
     const char *ctype = (inline_flag[0] == '1') ? guess_mime(path) : "application/octet-stream";
     const char *disp  = (inline_flag[0] == '1') ? "inline" : "attachment";
 
@@ -197,30 +484,108 @@ void file_mgr_handle_download(int client_fd, const char *req) {
         "Content-Disposition: %s; filename=\"%s\"\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n",
-        ctype, disp, base, (size_t)st.st_size
+        ctype, disp, safe_base, (size_t)st.st_size
     );
-    if (hlen > 0) send(client_fd, hdr, (size_t)hlen, 0);
+    if (hlen > 0 && send_all(client_fd, hdr, (size_t)hlen) != 0) {
+        fclose(fp);
+        return;
+    }
 
     char *buf = malloc(STREAM_CHUNK);
     if (buf) {
         size_t n;
         while ((n = fread(buf, 1, STREAM_CHUNK, fp)) > 0) {
-            size_t sent = 0;
-            while (sent < n) {
-                ssize_t w = send(client_fd, buf + sent, n - sent, 0);
-                if (w <= 0) { n = 0; break; }
-                sent += (size_t)w;
-            }
-            if (n == 0) break;
+            if (send_all(client_fd, buf, n) != 0) break;
         }
         free(buf);
     }
     fclose(fp);
 }
 
+/* Extract form field from multipart/form-data body */
+static int extract_multipart_field(const char *body, size_t body_len, const char *field_name, char *out, size_t out_len) {
+    if (!body || !field_name || !out || out_len == 0) return -1;
+
+    /* Find the boundary from the first line */
+    const char *boundary = body;
+    const char *boundary_end = strstr(boundary, "\r\n");
+    if (!boundary_end) return -1;
+    size_t boundary_len = boundary_end - boundary;
+    if (boundary_len < 2 || boundary_len > 200) return -1;  /* boundary with -- prefix */
+
+    /* Search for the field - iterate through each part */
+    const char *part_start = body;
+    while (part_start < body + body_len) {
+        /* Find next boundary */
+        const char *found_boundary = strstr(part_start, boundary);
+        if (!found_boundary) break;
+
+        /* Move past boundary + CRLF */
+        part_start = found_boundary + boundary_len;
+        if (part_start[0] == '\r' && part_start[1] == '\n') part_start += 2;
+
+        /* Find part headers end */
+        const char *headers_end = strstr(part_start, "\r\n\r\n");
+        if (!headers_end) break;
+
+        /* Check if this part has our field name in Content-Disposition */
+        const char *disp = part_start;
+        int found_field = 0;
+        while (disp < headers_end) {
+            const char *line_end = strstr(disp, "\r\n");
+            if (!line_end || line_end > headers_end) line_end = headers_end;
+            if (strstr(disp, "name=\"") && strstr(disp, field_name)) {
+                found_field = 1;
+                break;
+            }
+            disp = line_end + 2;
+        }
+
+        if (found_field) {
+            /* Extract field value (after headers) */
+            const char *value_start = headers_end + 4;
+            const char *next_boundary = strstr(value_start, boundary);
+            size_t value_len = next_boundary ? (next_boundary - value_start) : (body + body_len - value_start);
+
+            /* Trim trailing \r\n */
+            while (value_len > 0 && (value_start[value_len - 1] == '\r' || value_start[value_len - 1] == '\n')) {
+                value_len--;
+            }
+
+            if (value_len >= out_len) value_len = out_len - 1;
+            memcpy(out, value_start, value_len);
+            out[value_len] = '\0';
+            return 0;
+        }
+
+        /* Move to after this part (find next boundary after headers) */
+        part_start = headers_end + 4;
+        const char *next_boundary = strstr(part_start, boundary);
+        if (next_boundary) {
+            part_start = next_boundary;
+        } else {
+            break;
+        }
+    }
+    return -1;
+}
+
 void file_mgr_handle_upload(int client_fd, const char *req, const char *body_start, size_t body_avail) {
     char path[256];
-    if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
+    /* Try query string first (for backward compat) */
+    if (extract_query_param(req, "path", path, sizeof(path)) != 0) {
+        /* Try form body (application/x-www-form-urlencoded) */
+        if (extract_form_param(body_start, "path", path, sizeof(path)) != 0) {
+            /* Try multipart/form-data */
+            if (extract_multipart_field(body_start, body_avail, "path", path, sizeof(path)) != 0) {
+                orbis_log_add("ERR", "upload: path param not found, body_avail=%zu", body_avail);
+                send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"path parameter required\"}");
+                return;
+            }
+        }
+    }
+    if (!is_writable_path(path)) {
+        orbis_log_add("ERR", "upload: is_writable_path failed for path=%s", path);
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino nao permitido\"}");
         return;
     }
@@ -231,11 +596,34 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
         return;
     }
 
-    FILE *fp = fopen(path, "wb");
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
+
+#ifndef HOST_SIM
+    if (strncmp(path, "/data/pkg/", 10) == 0) {
+        mkdir("/data/pkg", 0755);
+    }
+#else
+    if (strncmp(path, "./pkg/", 6) == 0) {
+        char pkg_path[PATH_MAX];
+        const char *root = get_host_root();
+        snprintf(pkg_path, sizeof(pkg_path), "%s/pkg", root);
+        mkdir(pkg_path, 0755);
+    }
+#endif
+
+    FILE *fp = fopen(full_path, "wb");
     if (!fp) {
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao criar arquivo\"}");
         return;
     }
+
+    /* Extend socket timeout for large file upload (5 minutes) */
+    struct timeval tv;
+    tv.tv_sec = STREAM_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     uint64_t remaining = (uint64_t)content_len;
     int write_err = 0;
@@ -273,14 +661,14 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     if (fclose(fp) != 0) write_err = 1;
 
     if (write_err) {
-        unlink(path);
+        unlink(full_path);
         orbis_log_add("ERR", "Erro de escrita/disco cheio no upload: %s", path);
         send_http_json(client_fd, "507 Insufficient Storage", "{\"ok\":false,\"error\":\"Disco cheio ou erro de escrita\"}");
         return;
     }
 
     if (remaining > 0) {
-        unlink(path);
+        unlink(full_path);
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Upload incompleto ou cancelado\"}");
         return;
     }
@@ -289,13 +677,15 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     send_http_json(client_fd, "200 OK", "{\"ok\":true}");
 }
 
-void file_mgr_handle_mkdir(int client_fd, const char *req) {
+void file_mgr_handle_mkdir(int client_fd, const char *req, const char *body) {
     char path[256];
-    if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
+    if (extract_form_param(body, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Caminho nao permitido\"}");
         return;
     }
-    if (mkdir(path, 0755) != 0) {
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
+    if (mkdir(full_path, 0755) != 0) {
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Falha ao criar pasta\"}");
         return;
     }
@@ -303,35 +693,43 @@ void file_mgr_handle_mkdir(int client_fd, const char *req) {
     send_http_json(client_fd, "200 OK", "{\"ok\":true}");
 }
 
-void file_mgr_handle_delete(int client_fd, const char *req) {
+void file_mgr_handle_delete(int client_fd, const char *req, const char *body) {
     char path[256];
-    if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
+    if (extract_form_param(body, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Caminho protegido\"}");
         return;
     }
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(full_path, &st) != 0) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Nao encontrado\"}");
         return;
     }
-    int rc = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
+    int rc = S_ISDIR(st.st_mode) ? rmdir(full_path) : unlink(full_path);
     if (rc != 0) {
-        send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Falha ao apagar\"}");
+        send_http_json(client_fd, "400 Bad Request",
+                       S_ISDIR(st.st_mode)
+                           ? "{\"ok\":false,\"error\":\"Falha ao apagar (a pasta precisa estar vazia)\"}"
+                           : "{\"ok\":false,\"error\":\"Falha ao apagar\"}");
         return;
     }
     orbis_log_add("FILE", "Removido: %s", path);
     send_http_json(client_fd, "200 OK", "{\"ok\":true}");
 }
 
-void file_mgr_handle_rename(int client_fd, const char *req) {
+void file_mgr_handle_rename(int client_fd, const char *req, const char *body) {
     char from[256], to[256];
-    if (extract_query_param(req, "from", from, sizeof(from)) != 0 ||
-        extract_query_param(req, "to", to, sizeof(to)) != 0 ||
+    if (extract_form_param(body, "from", from, sizeof(from)) != 0 ||
+        extract_form_param(body, "to", to, sizeof(to)) != 0 ||
         !is_writable_path(from) || !is_writable_path(to)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Caminho nao permitido\"}");
         return;
     }
-    if (rename(from, to) != 0) {
+    char full_from[PATH_MAX], full_to[PATH_MAX];
+    virtual_to_full_path(from, full_from, sizeof(full_from));
+    virtual_to_full_path(to, full_to, sizeof(full_to));
+    if (rename(full_from, full_to) != 0) {
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Falha ao renomear/mover\"}");
         return;
     }
@@ -339,10 +737,10 @@ void file_mgr_handle_rename(int client_fd, const char *req) {
     send_http_json(client_fd, "200 OK", "{\"ok\":true}");
 }
 
-void file_mgr_handle_copy(int client_fd, const char *req) {
+void file_mgr_handle_copy(int client_fd, const char *req, const char *body) {
     char from[256], to[256];
-    if (extract_query_param(req, "from", from, sizeof(from)) != 0 ||
-        extract_query_param(req, "to", to, sizeof(to)) != 0 ||
+    if (extract_form_param(body, "from", from, sizeof(from)) != 0 ||
+        extract_form_param(body, "to", to, sizeof(to)) != 0 ||
         !is_safe_path(from) || !is_writable_path(to)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Caminho nao permitido\"}");
         return;
@@ -351,12 +749,15 @@ void file_mgr_handle_copy(int client_fd, const char *req) {
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Origem e destino sao o mesmo arquivo\"}");
         return;
     }
+    char full_from[PATH_MAX], full_to[PATH_MAX];
+    virtual_to_full_path(from, full_from, sizeof(full_from));
+    virtual_to_full_path(to, full_to, sizeof(full_to));
     struct stat st_from, st_to;
-    if (stat(from, &st_from) != 0 || S_ISDIR(st_from.st_mode)) {
+    if (stat(full_from, &st_from) != 0 || S_ISDIR(st_from.st_mode)) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Arquivo de origem invalido\"}");
         return;
     }
-    if (stat(to, &st_to) == 0) {
+    if (stat(full_to, &st_to) == 0) {
         if (S_ISDIR(st_to.st_mode)) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Destino e uma pasta\"}");
             return;
@@ -366,12 +767,12 @@ void file_mgr_handle_copy(int client_fd, const char *req) {
             return;
         }
     }
-    FILE *src = fopen(from, "rb");
+    FILE *src = fopen(full_from, "rb");
     if (!src) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Origem nao encontrada\"}");
         return;
     }
-    FILE *dst = fopen(to, "wb");
+    FILE *dst = fopen(full_to, "wb");
     if (!dst) {
         fclose(src);
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao criar destino\"}");
@@ -379,7 +780,7 @@ void file_mgr_handle_copy(int client_fd, const char *req) {
     }
     char *buf = malloc(STREAM_CHUNK);
     if (!buf) {
-        fclose(src); fclose(dst); unlink(to);
+        fclose(src); fclose(dst); unlink(full_to);
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Sem memoria\"}");
         return;
     }
@@ -393,7 +794,7 @@ void file_mgr_handle_copy(int client_fd, const char *req) {
     if (fflush(dst) != 0) write_err = 1;
     if (fclose(dst) != 0) write_err = 1;
     if (write_err) {
-        unlink(to);
+        unlink(full_to);
         send_http_json(client_fd, "507 Insufficient Storage", "{\"ok\":false,\"error\":\"Erro ao copiar\"}");
         return;
     }
@@ -403,7 +804,7 @@ void file_mgr_handle_copy(int client_fd, const char *req) {
 
 void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_start, size_t body_avail) {
     char path[256];
-    if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
+    if (extract_form_param(body_start, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino protegido\"}");
         return;
     }
@@ -412,9 +813,16 @@ void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Tamanho invalido (max 512 KB)\"}");
         return;
     }
-    FILE *fp = fopen(path, "wb");
+
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
+
+    /* Atomic write: write to temp file in same directory, then rename */
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.orbistmp", full_path);
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
-        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Erro ao abrir arquivo\"}");
+        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Erro ao criar arquivo temporario\"}");
         return;
     }
     size_t remaining = (size_t)content_len;
@@ -435,7 +843,13 @@ void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_
     if (fflush(fp) != 0) err = 1;
     if (fclose(fp) != 0) err = 1;
     if (err || remaining > 0) {
+        unlink(tmp_path);
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao salvar\"}");
+        return;
+    }
+    if (rename(tmp_path, full_path) != 0) {
+        unlink(tmp_path);
+        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao substituir arquivo\"}");
         return;
     }
     orbis_log_add("FILE", "Texto salvo: %s", path);
@@ -467,22 +881,30 @@ static void wr_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-static void collect_zip_items(const char *dir_path, const char *rel_prefix, zip_item_t *items, int *count, int max_items) {
+static void collect_zip_items(const char *dir_path, const char *rel_prefix,
+                              zip_item_t *items, int *count, int max_items,
+                              int *truncated, int depth) {
+    if (depth > MAX_ZIP_DEPTH) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && *count < max_items) {
+    while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char full[512], rel[256];
-        snprintf(full, sizeof(full), "%s/%s", strcmp(dir_path, "/") == 0 ? "" : dir_path, ent->d_name);
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
         if (rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
         else snprintf(rel, sizeof(rel), "%s", ent->d_name);
 
         struct stat st;
-        if (stat(full, &st) != 0) continue;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            collect_zip_items(full, rel, items, count, max_items);
+            collect_zip_items(full, rel, items, count, max_items, truncated, depth + 1);
+            if (*truncated) break;
         } else if (S_ISREG(st.st_mode) && st.st_size <= 0x7FFFFFFF) {
+            if (*count >= max_items) {
+                *truncated = 1;
+                break;
+            }
             snprintf(items[*count].full_path, sizeof(items[*count].full_path), "%s", full);
             snprintf(items[*count].rel_path, sizeof(items[*count].rel_path), "%s", rel);
             items[*count].size = (uint32_t)st.st_size;
@@ -493,31 +915,21 @@ static void collect_zip_items(const char *dir_path, const char *rel_prefix, zip_
     closedir(d);
 }
 
-static int send_all(int fd, const void *data, size_t len) {
-    const char *p = (const char *)data;
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
 void file_mgr_handle_zip(int client_fd, const char *req) {
     char path[256];
     if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_safe_path(path)) {
         send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Caminho invalido\"}");
         return;
     }
+    char full_path[PATH_MAX];
+    virtual_to_full_path(path, full_path, sizeof(full_path));
     struct stat st;
-    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (stat(full_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
         send_http_json(client_fd, "404 Not Found", "{\"ok\":false,\"error\":\"Pasta nao encontrada\"}");
         return;
     }
 
-    int max_items = 128;
-    zip_item_t *items = calloc((size_t)max_items, sizeof(zip_item_t));
+    zip_item_t *items = calloc((size_t)MAX_ZIP_ITEMS, sizeof(zip_item_t));
     char *buf = malloc(STREAM_CHUNK);
     if (!items || !buf) {
         free(items); free(buf);
@@ -526,7 +938,15 @@ void file_mgr_handle_zip(int client_fd, const char *req) {
     }
 
     int count = 0;
-    collect_zip_items(path, "", items, &count, max_items);
+    int truncated = 0;
+    collect_zip_items(full_path, "", items, &count, MAX_ZIP_ITEMS, &truncated, 0);
+    if (truncated) {
+        free(items);
+        free(buf);
+        send_http_json(client_fd, "413 Payload Too Large",
+                       "{\"ok\":false,\"error\":\"Pasta excede 512 arquivos para ZIP direto\"}");
+        return;
+    }
 
     uint64_t raw_bytes = 0;
     for (int i = 0; i < count; i++) {
@@ -545,13 +965,16 @@ void file_mgr_handle_zip(int client_fd, const char *req) {
     for (int i = 0; i < count; i++) {
         FILE *fp = fopen(items[i].full_path, "rb");
         uint32_t crc = 0;
+        uint32_t actual = 0;
         if (fp) {
             size_t n;
             while ((n = fread(buf, 1, STREAM_CHUNK, fp)) > 0) {
                 crc = crc32_update(crc, (const uint8_t *)buf, n);
+                actual += (uint32_t)n;
             }
             fclose(fp);
         }
+        items[i].size = actual;
         items[i].crc = crc;
         items[i].local_off = cur_off;
         uint16_t nlen = (uint16_t)strlen(items[i].rel_path);
@@ -562,6 +985,9 @@ void file_mgr_handle_zip(int client_fd, const char *req) {
 
     const char *base = strrchr(path, '/');
     base = (base && base[1]) ? (base + 1) : "backup";
+    char safe_base[128];
+    sanitize_filename_hdr(base, safe_base, sizeof(safe_base));
+
     char hdr[512];
     int hlen = snprintf(
         hdr, sizeof(hdr),
@@ -570,14 +996,22 @@ void file_mgr_handle_zip(int client_fd, const char *req) {
         "Content-Disposition: attachment; filename=\"%s.zip\"\r\n"
         "Content-Length: %llu\r\n"
         "Connection: close\r\n\r\n",
-        base, (unsigned long long)total_zip_size
+        safe_base, (unsigned long long)total_zip_size
     );
     if (hlen > 0 && send_all(client_fd, hdr, (size_t)hlen) != 0) {
         free(items); free(buf);
         return;
     }
 
-    for (int i = 0; i < count; i++) {
+    /* Extend socket timeout for ZIP streaming (5 minutes) */
+    struct timeval tv;
+    tv.tv_sec = STREAM_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    int send_err = 0;
+    for (int i = 0; i < count && !send_err; i++) {
         uint16_t nlen = (uint16_t)strlen(items[i].rel_path);
         uint8_t lfh[30] = {0};
         wr_le32(lfh, 0x04034B50u);
@@ -586,45 +1020,67 @@ void file_mgr_handle_zip(int client_fd, const char *req) {
         wr_le32(lfh + 18, items[i].size);
         wr_le32(lfh + 22, items[i].size);
         wr_le16(lfh + 26, nlen);
-        if (send_all(client_fd, lfh, 30) != 0 || send_all(client_fd, items[i].rel_path, nlen) != 0) break;
+        if (send_all(client_fd, lfh, 30) != 0 || send_all(client_fd, items[i].rel_path, nlen) != 0) {
+            send_err = 1;
+            break;
+        }
 
+        uint32_t rem = items[i].size;
         FILE *fp = fopen(items[i].full_path, "rb");
         if (fp) {
-            size_t n;
-            while ((n = fread(buf, 1, STREAM_CHUNK, fp)) > 0) {
-                if (send_all(client_fd, buf, n) != 0) break;
+            while (rem > 0) {
+                size_t want = rem < STREAM_CHUNK ? (size_t)rem : STREAM_CHUNK;
+                size_t n = fread(buf, 1, want, fp);
+                if (n == 0) {
+                    send_err = 1;
+                    break;
+                }
+                if (send_all(client_fd, buf, n) != 0) {
+                    send_err = 1;
+                    break;
+                }
+                rem -= (uint32_t)n;
             }
             fclose(fp);
+        } else if (rem > 0) {
+            send_err = 1;
         }
     }
 
-    uint32_t cd_off = cur_off;
-    uint32_t cd_size = 0;
-    for (int i = 0; i < count; i++) {
-        uint16_t nlen = (uint16_t)strlen(items[i].rel_path);
-        uint8_t cdh[46] = {0};
-        wr_le32(cdh, 0x02014B50u);
-        wr_le16(cdh + 4, 20);
-        wr_le16(cdh + 6, 20);
-        wr_le32(cdh + 16, items[i].crc);
-        wr_le32(cdh + 20, items[i].size);
-        wr_le32(cdh + 24, items[i].size);
-        wr_le16(cdh + 28, nlen);
-        wr_le32(cdh + 42, items[i].local_off);
-        send_all(client_fd, cdh, 46);
-        send_all(client_fd, items[i].rel_path, nlen);
-        cd_size += 46u + nlen;
+    if (!send_err) {
+        uint32_t cd_off = cur_off;
+        uint32_t cd_size = 0;
+        for (int i = 0; i < count && !send_err; i++) {
+            uint16_t nlen = (uint16_t)strlen(items[i].rel_path);
+            uint8_t cdh[46] = {0};
+            wr_le32(cdh, 0x02014B50u);
+            wr_le16(cdh + 4, 20);
+            wr_le16(cdh + 6, 20);
+            wr_le32(cdh + 16, items[i].crc);
+            wr_le32(cdh + 20, items[i].size);
+            wr_le32(cdh + 24, items[i].size);
+            wr_le16(cdh + 28, nlen);
+            wr_le32(cdh + 42, items[i].local_off);
+            if (send_all(client_fd, cdh, 46) != 0 || send_all(client_fd, items[i].rel_path, nlen) != 0) {
+                send_err = 1;
+                break;
+            }
+            cd_size += 46u + nlen;
+        }
+
+        if (!send_err) {
+            uint8_t eocd[22] = {0};
+            wr_le32(eocd, 0x06054B50u);
+            wr_le16(eocd + 8, (uint16_t)count);
+            wr_le16(eocd + 10, (uint16_t)count);
+            wr_le32(eocd + 12, cd_size);
+            wr_le32(eocd + 16, cd_off);
+            if (send_all(client_fd, eocd, 22) == 0) {
+                orbis_log_add("FILE", "Backup ZIP baixado: %s (%d arquivos)", path, count);
+            }
+        }
     }
 
-    uint8_t eocd[22] = {0};
-    wr_le32(eocd, 0x06054B50u);
-    wr_le16(eocd + 8, (uint16_t)count);
-    wr_le16(eocd + 10, (uint16_t)count);
-    wr_le32(eocd + 12, cd_size);
-    wr_le32(eocd + 16, cd_off);
-    send_all(client_fd, eocd, 22);
-
-    orbis_log_add("FILE", "Backup ZIP baixado: %s (%d arquivos)", path, count);
     free(items);
     free(buf);
 }
@@ -636,57 +1092,58 @@ static int is_cleanup_candidate(const char *name) {
            strcasecmp(ext, ".log") == 0 || strcasecmp(ext, ".pkg") == 0;
 }
 
-void file_mgr_handle_cleanup_scan(int client_fd) {
-    const char *scan_dir = DEFAULT_BROWSE_PATH;
+static void scan_cleanup_dir(const char *scan_dir, strbuf_t *sb, int *added) {
     DIR *d = opendir(scan_dir);
-    size_t cap = 16384;
-    char *json = malloc(cap);
-    if (!json) {
-        if (d) closedir(d);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && *added < 64) {
+        if (ent->d_name[0] == '.' || !is_cleanup_candidate(ent->d_name)) continue;
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", scan_dir, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) continue;
+        const char *ext = strrchr(ent->d_name, '.');
+        const char *kind = (ext && strcasecmp(ext, ".pkg") == 0) ? "pkg" : "temp";
+        char esc_n[128], esc_p[512];
+        json_escape(ent->d_name, esc_n, sizeof(esc_n));
+        json_escape(full, esc_p, sizeof(esc_p));
+        if (sb_appendf(sb, "%s{\"name\":\"%s\",\"path\":\"%s\",\"kind\":\"%s\",\"size\":%zu}",
+                   *added > 0 ? "," : "", esc_n, esc_p, kind, (size_t)st.st_size) != 0) {
+            closedir(d);
+            return;
+        }
+        (*added)++;
+    }
+    closedir(d);
+}
+
+void file_mgr_handle_cleanup_scan(int client_fd) {
+    strbuf_t sb;
+    if (sb_init(&sb, 4096) != 0) {
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false}");
         return;
     }
-
-    size_t off = 0;
-    appendf(json, cap, &off, "{\"ok\":true,\"items\":[");
-    int added = 0;
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL && added < 64 && off + 300 < cap) {
-            if (ent->d_name[0] == '.' || !is_cleanup_candidate(ent->d_name)) continue;
-            char full[512];
-            snprintf(full, sizeof(full), "%s/%s", scan_dir, ent->d_name);
-            struct stat st;
-            if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) continue;
-            const char *ext = strrchr(ent->d_name, '.');
-            const char *kind = (ext && strcasecmp(ext, ".pkg") == 0) ? "pkg" : "temp";
-            char esc_n[128], esc_p[512];
-            json_escape(ent->d_name, esc_n, sizeof(esc_n));
-            json_escape(full, esc_p, sizeof(esc_p));
-            appendf(json, cap, &off, "%s{\"name\":\"%s\",\"path\":\"%s\",\"kind\":\"%s\",\"size\":%zu}",
-                    added > 0 ? "," : "", esc_n, esc_p, kind, (size_t)st.st_size);
-            added++;
-        }
-        closedir(d);
+    if (sb_appendf(&sb, "{\"ok\":true,\"items\":[") != 0) {
+        send_sb_json(client_fd, &sb);
+        return;
     }
-    appendf(json, cap, &off, "]}");
-    send_http_json(client_fd, "200 OK", json);
-    free(json);
+    int added = 0;
+#ifdef HOST_SIM
+    scan_cleanup_dir(".", &sb, &added);
+#else
+    scan_cleanup_dir("/data", &sb, &added);
+    scan_cleanup_dir("/data/pkg", &sb, &added);
+#endif
+    if (sb_check_oom(&sb) != 0) { send_sb_json(client_fd, &sb); return; }
+    if (sb_appendf(&sb, "]}") != 0) { send_sb_json(client_fd, &sb); return; }
+    send_sb_json(client_fd, &sb);
 }
 
 void file_mgr_handle_app_icon(int client_fd, const char *req) {
     char tid[32] = {0};
-    if (extract_query_param(req, "tid", tid, sizeof(tid)) != 0 || strlen(tid) < 4 || strlen(tid) > 16) {
+    if (extract_query_param(req, "tid", tid, sizeof(tid)) != 0 || !is_valid_title_id(tid, 4, 16)) {
         send_http_bytes(client_fd, "404 Not Found", "text/plain; charset=utf-8", NULL, "Not Found", 9);
         return;
-    }
-    for (size_t i = 0; tid[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)tid[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-        if (!ok) {
-            send_http_bytes(client_fd, "400 Bad Request", "text/plain; charset=utf-8", NULL, "Bad Request", 11);
-            return;
-        }
     }
 
     FILE *fp = NULL;
@@ -724,17 +1181,125 @@ void file_mgr_handle_app_icon(int client_fd, const char *req) {
                         "Cache-Control: max-age=86400\r\n"
                         "Connection: close\r\n\r\n",
                         (size_t)st.st_size);
-    if (hlen > 0) send(client_fd, hdr, (size_t)hlen, 0);
+    if (hlen > 0 && send_all(client_fd, hdr, (size_t)hlen) != 0) {
+        fclose(fp);
+        return;
+    }
 
     char buf[16384];
     size_t nr;
     while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        size_t sent = 0;
-        while (sent < nr) {
-            ssize_t w = send(client_fd, buf + sent, nr - sent, 0);
-            if (w <= 0) { fclose(fp); return; }
-            sent += (size_t)w;
+        if (send_all(client_fd, buf, nr) != 0) {
+            fclose(fp);
+            return;
         }
+    }
+    fclose(fp);
+}
+
+#ifdef HOST_SIM
+#define WEBKITTY_DIR "./webkitty"
+#else
+#define WEBKITTY_DIR "/data/webkitty"
+#endif
+
+void file_mgr_handle_webkitty(int client_fd, const char *req) {
+    const char *sp1 = strchr(req, ' ');
+    if (!sp1) {
+        send_http_bytes(client_fd, "400 Bad Request", "text/plain; charset=utf-8", NULL, "Bad Request", 11);
+        return;
+    }
+    const char *uri = sp1 + 1;
+    const char *sp2 = strpbrk(uri, " \r\n");
+    size_t uri_len = sp2 ? (size_t)(sp2 - uri) : strlen(uri);
+
+    /* Strip query string if any */
+    const char *q = memchr(uri, '?', uri_len);
+    if (q) uri_len = (size_t)(q - uri);
+
+    if (uri_len < 9 || strncmp(uri, "/webkitty", 9) != 0) {
+        send_http_bytes(client_fd, "404 Not Found", "text/plain; charset=utf-8", NULL, "Not Found", 9);
+        return;
+    }
+
+    if (uri_len == 9 && strncmp(uri, "/webkitty", 9) == 0) {
+        const char *redir =
+            "HTTP/1.1 302 Found\r\n"
+            "Location: /webkitty/\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(client_fd, redir, strlen(redir));
+        return;
+    }
+
+    char rel[256] = "index.html";
+    if (uri_len > 10 && uri[9] == '/') {
+        size_t rlen = uri_len - 10;
+        if (rlen >= sizeof(rel)) rlen = sizeof(rel) - 1;
+        char raw[256];
+        memcpy(raw, uri + 10, rlen);
+        raw[rlen] = '\0';
+        url_decode(raw, rel, sizeof(rel));
+        if (rel[0] == '\0' || rel[strlen(rel) - 1] == '/') {
+            snprintf(rel, sizeof(rel), "index.html");
+        }
+    }
+
+    if (rel[0] == '/' || has_dotdot_segment(rel)) {
+        send_http_bytes(client_fd, "403 Forbidden", "text/plain; charset=utf-8", NULL, "Forbidden", 9);
+        return;
+    }
+
+    char full[512];
+    snprintf(full, sizeof(full), "%s/%s", WEBKITTY_DIR, rel);
+
+    struct stat st;
+    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+        if (strcmp(rel, "index.html") == 0) {
+            const char *msg =
+                "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='utf-8'>"
+                "<title>WebKitty Local</title></head><body style='font-family:sans-serif;padding:24px'>"
+                "<h2>WebKitty Local nao encontrado</h2>"
+                "<p>Copie os arquivos do <code>ArabPixel/WebKitty</code> para <code>" WEBKITTY_DIR "</code> "
+                "(com <code>index.html</code> e <code>cache.manifest</code>).</p>"
+                "</body></html>";
+            send_http_bytes(client_fd, "404 Not Found", "text/html; charset=utf-8", NULL, msg, strlen(msg));
+            return;
+        }
+        send_http_bytes(client_fd, "404 Not Found", "text/plain; charset=utf-8", NULL, "Not Found", 9);
+        return;
+    }
+
+    FILE *fp = fopen(full, "rb");
+    if (!fp) {
+        send_http_bytes(client_fd, "403 Forbidden", "text/plain; charset=utf-8", NULL, "Forbidden", 9);
+        return;
+    }
+
+    const char *ctype = guess_mime(full);
+    /* Allow PS4 ApplicationCache to store WebKitty offline */
+    char hdr[384];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: public, max-age=3600\r\n"
+        "Connection: close\r\n\r\n",
+        ctype, (size_t)st.st_size
+    );
+    if (hlen > 0 && send_all(client_fd, hdr, (size_t)hlen) != 0) {
+        fclose(fp);
+        return;
+    }
+
+    char *buf = malloc(STREAM_CHUNK);
+    if (buf) {
+        size_t nr;
+        while ((nr = fread(buf, 1, STREAM_CHUNK, fp)) > 0) {
+            if (send_all(client_fd, buf, nr) != 0) break;
+        }
+        free(buf);
     }
     fclose(fp);
 }
