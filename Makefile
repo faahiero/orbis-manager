@@ -3,8 +3,6 @@ PS4_PORT ?= 9021
 
 ifdef PS4_PAYLOAD_SDK
     include $(PS4_PAYLOAD_SDK)/toolchain/orbis.mk
-else
-    $(error PS4_PAYLOAD_SDK is undefined)
 endif
 
 ELF      := OrbisMgr.elf
@@ -25,13 +23,20 @@ CFLAGS       := -Wall -Werror -O2 -g -pthread -Ibackend/include
 ELF_LDFLAGS  :=
 HOST_LDFLAGS := -pthread
 
-all: assets $(ELF)
+.PHONY: all assets host clean test check-ps4-sdk
+
+all: check-ps4-sdk assets $(ELF)
+
+check-ps4-sdk:
+ifndef PS4_PAYLOAD_SDK
+	$(error PS4_PAYLOAD_SDK is undefined. Set PS4_PAYLOAD_SDK for PS4 builds, or run 'make host' for the local simulator)
+endif
 
 assets:
 	cd frontend && npm run build
 	python3 scripts/embed_assets.py frontend/dist backend/include/assets.h
 
-$(ELF): $(SRCS) backend/include/assets.h
+$(ELF): check-ps4-sdk $(SRCS) backend/include/assets.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(ELF_LDFLAGS)
 
 host: assets $(SRCS)
@@ -40,5 +45,5 @@ host: assets $(SRCS)
 clean:
 	rm -f $(ELF) $(HOST_BIN) backend/include/assets.h
 
-test: $(ELF)
+test: check-ps4-sdk $(ELF)
 	$(PS4_DEPLOY) -h $(PS4_HOST) -p $(PS4_PORT) $^

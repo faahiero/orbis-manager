@@ -37,12 +37,12 @@ Basta enviar o `OrbisMgr.elf` para o `elfldr` (porta `9021`) e abrir `http://<IP
   - Fila de boot configurável salva em `/data/orbismgr/autoload.txt`, com trava automática de sessão (`/tmp/orbismgr_autoload.done`) para evitar execuções duplicadas no mesmo ciclo de boot.
 
 - **Backup de Saves (`Saves`) & Galeria (`Mídia`)**
-  - Lista os *saves* em `/user/home/*/savedata` resolvendo automaticamente o **nome do usuário local** (`sceUserServiceGetUserName`) e o **nome real do jogo** (`param.sfo`), com download em **`.zip`** em 1 clique.
+  - Lista os *saves* em `/user/home/*/savedata` resolvendo automaticamente o **nome do usuário local** (`username.dat`) e o **nome real do jogo** (`param.sfo`), com download em **`.zip`** em 1 clique e backup automático assíncrono em `/data/orbismgr/backups/<user>/<title_id>`.
   - Visualização e download de capturas de tela e clipes de vídeo em `/user/av_contents`.
 
 - **Processos, Logs & Configurações (`Processos` / `Logs` / `Configurações`)**
   - Top 20 processos por uso de memória RAM (`sysctl` + `sceKernelGetAppInfo`) e logs internos em *ring buffer* na RAM (zero desgaste de escrita no HD/SSD).
-  - **Controle Térmico Seguro:** inicia sempre em **`Stock (79 °C, Padrão Sony)`** — modo 100% passivo que não altera `/dev/icc_fan` no boot. Oferece perfis **Silencioso (`76 °C`)**, **Balanceado (`70 °C`)**, **Frio (`62 °C`)**, **Manual (`55–82 °C`)**, **Regras Automáticas por Jogo (`TitleID`)** (`/data/orbismgr/fan_rules.txt`) e **Alerta Térmico (`60–85 °C`)** com notificação na TV + bip.
+  - **Controle Térmico Seguro:** inicia sempre em **`Stock (79 °C, Padrão Sony)`** — modo 100% passivo que não altera `/dev/icc_fan` no boot. Oferece perfis **Silencioso (`76 °C`)**, **Balanceado (`70 °C`)**, **Frio (`62 °C`)**, **Manual (`55–79 °C`)**, **Regras Automáticas por Jogo (`TitleID`)** (`/data/orbismgr/fan_rules.txt`) e **Alerta Térmico (`60–85 °C`)** com notificação na TV + bip.
   - **Limpeza Rápida** de arquivos temporários/instaladores em `/data`, **Tema Escuro/Claro**, **Command Palette (`Ctrl/Cmd + K`)**, notificações nativas na TV e menu de energia (**Tocar Bip**, **Reiniciar Console** com `sync()` e **Encerrar Daemon**).
 
 ---
@@ -52,8 +52,9 @@ Basta enviar o `OrbisMgr.elf` para o `elfldr` (porta `9021`) e abrir `http://<IP
 - **Binário único (~309 KB):** o frontend em React + Vite é compilado, comprimido com `gzip` (`scripts/embed_assets.py`) e embutido diretamente em `backend/include/assets.h` dentro do `OrbisMgr.elf`.
 - **Backend C multithread leve:** servidor HTTP próprio com pool limitado (`MAX_WORKERS = 8`), *timeouts* de socket (`30s`), proteção contra `SIGPIPE` e buffers de streaming de `64 KB` para preservar a memória do PS4.
 - **Proteções de sistema e hardware:**
-  - Escrita e exclusão restritas exclusivamente a `/data/`, `/user/` e `/mnt/usb*` (partições críticas como `/system` são bloqueadas, assim como segmentos `..` de *path traversal*).
-  - Controle de ventoinha via `/dev/icc_fan` (`ioctl 0xC01C8F06` → `0xC01C8F07`) limitado por software à faixa segura de `55 °C` a `82 °C`, mantendo todas as proteções térmicas nativas do SYSCON.
+  - Escrita e exclusão restritas exclusivamente a `/data/`, `/user/` e `/mnt/usb[0-7]/` (partições críticas como `/system` são bloqueadas, assim como segmentos `..` e escapes via symlinks).
+  - Controle de ventoinha via `/dev/icc_fan` (`ioctl 0xC01C8F07`) limitado por software à faixa segura de `55 °C` a `79 °C` (nunca acima do padrão Sony), mantendo todas as proteções térmicas nativas do SYSCON.
+  - Rotas de mutação (`/api/power`, `/api/fan`, `/api/notify`) exigem método `POST` para mitigar CSRF na rede local.
 
 ```text
 orbis-manager/
@@ -120,7 +121,7 @@ make
 ```
 
 ### 2. Rodar o Simulador Local no macOS / Linux (`OrbisMgr-host`)
-Para desenvolver e testar toda a interface web e as rotas HTTP localmente sem precisar do PS4:
+Para desenvolver e testar toda a interface web e as rotas HTTP localmente sem precisar do PS4 (não requer `PS4_PAYLOAD_SDK`):
 ```bash
 make host
 ./OrbisMgr-host
