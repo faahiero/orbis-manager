@@ -8,12 +8,13 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 #define FAN_MIN_TEMP    55
-#define FAN_MAX_TEMP    82
+#define FAN_MAX_TEMP    79
 #define ALERT_MIN_TEMP  60
 #define ALERT_MAX_TEMP  85
 #define ALERT_COOLDOWN  60
@@ -40,6 +41,9 @@ static char       g_last_auto_title[32] = "";
 static int        g_auto_applied = 0;
 static int        g_auto_backup_saves = 0;
 
+static pthread_mutex_t g_backup_lock = PTHREAD_MUTEX_INITIALIZER;
+static int             g_backup_busy = 0;
+
 static pthread_mutex_t g_th_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    g_th_run = 0;
 static fan_mode_t      g_mode = FAN_STOCK;
@@ -60,6 +64,11 @@ static int read_apu_temp(uint32_t *out) {
 }
 
 static int apply_fan_threshold(uint32_t temp_c) {
+    if (temp_c < FAN_MIN_TEMP || temp_c > FAN_MAX_TEMP) {
+        orbis_log_add("ERR", "Alvo termico fora da faixa segura (%u-%u C): %u C",
+                      FAN_MIN_TEMP, FAN_MAX_TEMP, temp_c);
+        return -1;
+    }
     orbis_log_add("FAN", "Alvo PS4 Slim aplicado: %u C (simulado)", temp_c);
     return 0;
 }
@@ -71,9 +80,14 @@ static int read_apu_temp(uint32_t *out) {
 }
 
 static int apply_fan_threshold(uint32_t temp_c) {
-    int fd = open("/dev/icc_fan", O_RDONLY);
+    if (temp_c < FAN_MIN_TEMP || temp_c > FAN_MAX_TEMP) {
+        orbis_log_add("ERR", "Alvo termico fora da faixa segura (%u-%u C): %u C",
+                      FAN_MIN_TEMP, FAN_MAX_TEMP, temp_c);
+        return -1;
+    }
+    int fd = open("/dev/icc_fan", O_RDWR);
     if (fd < 0) {
-        fd = open("/dev/icc_fan", O_RDWR);
+        fd = open("/dev/icc_fan", O_RDONLY);
     }
     if (fd < 0) {
         orbis_log_add("ERR", "Falha ao abrir /dev/icc_fan");
@@ -115,6 +129,55 @@ static uint32_t clamp_alert(int t) {
     if (t < ALERT_MIN_TEMP) return ALERT_MIN_TEMP;
     if (t > ALERT_MAX_TEMP) return ALERT_MAX_TEMP;
     return (uint32_t)t;
+}
+
+static int valid_rule_mode(const char *mode) {
+    return mode && (strcmp(mode, "stock") == 0 || strcmp(mode, "silent") == 0 ||
+                    strcmp(mode, "balanced") == 0 || strcmp(mode, "cool") == 0);
+}
+
+static void *save_backup_worker(void *arg) {
+    char *tid = (char *)arg;
+    if (tid) {
+        sys_backup_save_title(tid);
+        free(tid);
+    }
+    pthread_mutex_lock(&g_backup_lock);
+    g_backup_busy = 0;
+    pthread_mutex_unlock(&g_backup_lock);
+    return NULL;
+}
+
+static void start_async_save_backup(const char *title_id) {
+    if (!title_id || strncmp(title_id, "CUSA", 4) != 0) return;
+
+    pthread_mutex_lock(&g_backup_lock);
+    if (g_backup_busy) {
+        pthread_mutex_unlock(&g_backup_lock);
+        orbis_log_add("SAVE", "Backup ja em andamento; ignorando %s", title_id);
+        return;
+    }
+    g_backup_busy = 1;
+    pthread_mutex_unlock(&g_backup_lock);
+
+    char *copy = malloc(32);
+    if (!copy) {
+        pthread_mutex_lock(&g_backup_lock);
+        g_backup_busy = 0;
+        pthread_mutex_unlock(&g_backup_lock);
+        return;
+    }
+    snprintf(copy, 32, "%.9s", title_id);
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, save_backup_worker, copy) == 0) {
+        pthread_detach(tid);
+    } else {
+        free(copy);
+        pthread_mutex_lock(&g_backup_lock);
+        g_backup_busy = 0;
+        pthread_mutex_unlock(&g_backup_lock);
+    }
 }
 
 static void set_profile_internal(const char *mode, int target_temp, int alert_temp, int from_auto);
@@ -178,7 +241,9 @@ static void *thermal_worker(void *arg) {
             }
             snprintf(g_last_auto_title, sizeof(g_last_auto_title), "%s", cur_title);
             for (int i = 0; i < g_rules_count; i++) {
-                if (strncmp(cur_title, g_rules[i].title_id, 9) == 0) {
+                size_t rlen = strlen(g_rules[i].title_id);
+                if (rlen > 0 && strncmp(cur_title, g_rules[i].title_id, rlen) == 0 &&
+                    (cur_title[rlen] == '\0' || cur_title[rlen] == ' ')) {
                     snprintf(matched_mode, sizeof(matched_mode), "%s", g_rules[i].mode);
                     break;
                 }
@@ -190,7 +255,7 @@ static void *thermal_worker(void *arg) {
         pthread_mutex_unlock(&g_th_lock);
 
         if (backup_prev[0] != '\0') {
-            sys_backup_save_title(backup_prev);
+            start_async_save_backup(backup_prev);
         }
         if (matched_mode[0] != '\0') {
             orbis_log_add("FAN", "Regra automatica para %s -> %s", cur_title, matched_mode);
@@ -217,7 +282,7 @@ static void load_rules_file(void) {
         char *m = eq + 1;
         size_t ml = strlen(m);
         while (ml > 0 && (m[ml - 1] == '\n' || m[ml - 1] == '\r' || m[ml - 1] == ' ')) m[--ml] = '\0';
-        if (strlen(line) >= 4 && ml > 0) {
+        if (is_valid_title_id(line, 4, 15) && valid_rule_mode(m)) {
             snprintf(g_rules[g_rules_count].title_id, sizeof(g_rules[g_rules_count].title_id), "%s", line);
             snprintf(g_rules[g_rules_count].mode, sizeof(g_rules[g_rules_count].mode), "%s", m);
             g_rules_count++;
@@ -319,50 +384,58 @@ void thermal_get_state(const char **mode_name, uint32_t *target, uint32_t *alert
     pthread_mutex_unlock(&g_th_lock);
 }
 
-void thermal_append_history_json(char *buf, size_t cap, size_t *off) {
+void thermal_append_history_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_th_lock);
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     int start = (g_hist_head - g_hist_count + HIST_LEN) % HIST_LEN;
     for (int i = 0; i < g_hist_count; i++) {
         int idx = (start + i) % HIST_LEN;
-        appendf(buf, cap, off, "%s%u", i > 0 ? "," : "", g_hist[idx]);
+        sb_appendf(sb, "%s%u", i > 0 ? "," : "", g_hist[idx]);
     }
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
     pthread_mutex_unlock(&g_th_lock);
 }
 
-void thermal_append_rules_json(char *buf, size_t cap, size_t *off) {
+void thermal_append_rules_json(strbuf_t *sb) {
     pthread_mutex_lock(&g_th_lock);
-    appendf(buf, cap, off, "[");
+    sb_appendf(sb, "[");
     for (int i = 0; i < g_rules_count; i++) {
-        appendf(buf, cap, off, "%s{\"title_id\":\"%s\",\"mode\":\"%s\"}",
-                i > 0 ? "," : "", g_rules[i].title_id, g_rules[i].mode);
+        char esc_tid[32], esc_mode[32];
+        json_escape(g_rules[i].title_id, esc_tid, sizeof(esc_tid));
+        json_escape(g_rules[i].mode, esc_mode, sizeof(esc_mode));
+        sb_appendf(sb, "%s{\"title_id\":\"%s\",\"mode\":\"%s\"}",
+                   i > 0 ? "," : "", esc_tid, esc_mode);
     }
-    appendf(buf, cap, off, "]");
+    sb_appendf(sb, "]");
     pthread_mutex_unlock(&g_th_lock);
 }
 
 int thermal_save_rule(const char *title_id, const char *mode) {
-    if (!title_id || strlen(title_id) < 4 || !mode) return -1;
+    if (!is_valid_title_id(title_id, 4, 15) || !mode) return -1;
 
     pthread_mutex_lock(&g_th_lock);
     int found = -1;
     for (int i = 0; i < g_rules_count; i++) {
-        if (strcmp(g_rules[i].title_id, title_id) == 0) { found = i; break; }
+        if (strcmp(g_rules[i].title_id, title_id) == 0) {
+            found = i;
+            break;
+        }
     }
     if (strcmp(mode, "delete") == 0) {
         if (found >= 0) {
             for (int j = found; j + 1 < g_rules_count; j++) g_rules[j] = g_rules[j + 1];
             g_rules_count--;
         }
-    } else if (strcmp(mode, "stock") == 0 || strcmp(mode, "silent") == 0 ||
-               strcmp(mode, "balanced") == 0 || strcmp(mode, "cool") == 0) {
+    } else if (valid_rule_mode(mode)) {
         if (found >= 0) {
             snprintf(g_rules[found].mode, sizeof(g_rules[found].mode), "%s", mode);
         } else if (g_rules_count < MAX_FAN_RULES) {
             snprintf(g_rules[g_rules_count].title_id, sizeof(g_rules[g_rules_count].title_id), "%s", title_id);
             snprintf(g_rules[g_rules_count].mode, sizeof(g_rules[g_rules_count].mode), "%s", mode);
             g_rules_count++;
+        } else {
+            pthread_mutex_unlock(&g_th_lock);
+            return -1;
         }
     } else {
         pthread_mutex_unlock(&g_th_lock);
