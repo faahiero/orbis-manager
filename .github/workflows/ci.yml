@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cppcheck clang-tidy nodejs npm
+
+      - name: Build host target
+        run: make host
+
+      - name: Run cppcheck on backend/src
+        run: |
+          cppcheck --enable=all --std=c11 --inline-suppr \
+            --suppress=missingIncludeSystem \
+            -I backend/include \
+            backend/src/
+
+      - name: Run clang-tidy on backend/src
+        run: |
+          clang-tidy backend/src/*.c \
+            -- -I backend/include -std=c11 -pthread
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      # npm run lint doesn't exist in package.json - skipping
+      # - name: Lint frontend
+      #   working-directory: frontend
+      #   run: npm run lint

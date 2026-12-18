@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="OrbisMgr Smoke Tests" tests="23" failures="0" errors="0" skipped="0" time="0.354304" timestamp="2026-12-18T03:20:12">
+
+    <testcase name="GET /api/status" classname="OrbisMgr.SmokeTests" time="0.0188332"></testcase>
+    <testcase name="GET /api/library" classname="OrbisMgr.SmokeTests" time="0.023448"></testcase>
+    <testcase name="GET /api/pkg/list" classname="OrbisMgr.SmokeTests" time="0.015203"></testcase>
+    <testcase name="GET /api/plugins" classname="OrbisMgr.SmokeTests" time="0.0136292"></testcase>
+    <testcase name="GET /api/klog" classname="OrbisMgr.SmokeTests" time="0.0163245"></testcase>
+    <testcase name="GET /api/fan/rules" classname="OrbisMgr.SmokeTests" time="0.0120518"></testcase>
+    <testcase name="GET /api/files?path=/data" classname="OrbisMgr.SmokeTests" time="0.0153427"></testcase>
+    <testcase name="POST /api/power (buzzer)" classname="OrbisMgr.SmokeTests" time="0.0140965"></testcase>
+    <testcase name="POST /api/notify" classname="OrbisMgr.SmokeTests" time="0.0116425"></testcase>
+    <testcase name="POST /api/app/launch" classname="OrbisMgr.SmokeTests" time="0.016968"></testcase>
+    <testcase name="POST /api/app/kill" classname="OrbisMgr.SmokeTests" time="0.0147119"></testcase>
+    <testcase name="POST /api/files/mkdir" classname="OrbisMgr.SmokeTests" time="0.0128801"></testcase>
+    <testcase name="POST /api/files/delete" classname="OrbisMgr.SmokeTests" time="0.016341"></testcase>
+    <testcase name="POST /api/files/rename" classname="OrbisMgr.SmokeTests" time="0.0156822"></testcase>
+    <testcase name="POST /api/files/copy" classname="OrbisMgr.SmokeTests" time="0.0152459"></testcase>
+    <testcase name="POST /api/files/save" classname="OrbisMgr.SmokeTests" time="0.0163877"></testcase>
+    <testcase name="POST /api/files/upload" classname="OrbisMgr.SmokeTests" time="0.0158639"></testcase>
+    <testcase name="Path traversal blocked (/data/../../etc/passwd)" classname="OrbisMgr.SmokeTests" time="0.0162656"></testcase>
+    <testcase name="CSRF blocked (evil.com origin)" classname="OrbisMgr.SmokeTests" time="0.0132384"></testcase>
+    <testcase name="CSRF blocked (no origin header)" classname="OrbisMgr.SmokeTests" time="0.0149372"></testcase>
+    <testcase name="Streaming download /api/files/download" classname="OrbisMgr.SmokeTests" time="0.0163579"></testcase>
+    <testcase name="Streaming zip /api/files/zip" classname="OrbisMgr.SmokeTests" time="0.0160027"></testcase>
+    <testcase name="Server stops cleanly on /api/power exit" classname="OrbisMgr.SmokeTests" time="0.0128503"></testcase>
+</testsuite>

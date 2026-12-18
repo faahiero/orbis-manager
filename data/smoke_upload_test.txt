@@ -1,0 +1,7 @@
+--------------------------UfI0peGbL5fxBUVTzRttSM
+Content-Disposition: form-data; name="file"; filename="smoke_upload_test.txt"
+Content-Type: text/plain
+
+upload test content
+
+--------------------------UfI0peGbL5fxBUVTzRttSM--
