@@ -51,30 +51,142 @@ void orbis_reboot(void) {
 }
 #endif
 
-void appendf(char *buf, size_t cap, size_t *off, const char *fmt, ...) {
-    if (*off >= cap) return;
+int sb_init(strbuf_t *sb, size_t initial_cap) {
+    if (!sb) return -1;
+    if (initial_cap < 256) initial_cap = 256;
+    if (initial_cap > STRBUF_MAX_CAP) initial_cap = STRBUF_MAX_CAP;
+    sb->data = malloc(initial_cap);
+    if (!sb->data) {
+        sb->len = 0;
+        sb->cap = 0;
+        sb->oom = 1;
+        return -1;
+    }
+    sb->data[0] = '\0';
+    sb->len = 0;
+    sb->cap = initial_cap;
+    sb->oom = 0;
+    return 0;
+}
+
+void sb_free(strbuf_t *sb) {
+    if (!sb) return;
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+int sb_appendf(strbuf_t *sb, const char *fmt, ...) {
+    if (!sb || sb->oom || !sb->data) return -1;
+
     va_list ap;
     va_start(ap, fmt);
-    int w = vsnprintf(buf + *off, cap - *off, fmt, ap);
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+
+    size_t avail = sb->cap - sb->len;
+    int w = vsnprintf(sb->data + sb->len, avail, fmt, ap);
     va_end(ap);
-    if (w > 0) {
-        size_t adv = (size_t)w;
-        *off = (*off + adv < cap) ? (*off + adv) : (cap - 1);
+
+    if (w < 0) {
+        va_end(ap_copy);
+        sb->oom = 1;
+        return -1;
     }
+
+    if ((size_t)w < avail) {
+        sb->len += (size_t)w;
+        va_end(ap_copy);
+        return 0;
+    }
+
+    size_t needed = sb->len + (size_t)w + 1;
+    if (needed > STRBUF_MAX_CAP) {
+        va_end(ap_copy);
+        sb->oom = 1;
+        return -1;
+    }
+
+    size_t new_cap = sb->cap;
+    while (new_cap < needed) {
+        if (new_cap >= STRBUF_MAX_CAP / 2) {
+            new_cap = STRBUF_MAX_CAP;
+            break;
+        }
+        new_cap *= 2;
+    }
+
+    char *grown = realloc(sb->data, new_cap);
+    if (!grown) {
+        va_end(ap_copy);
+        sb->oom = 1;
+        return -1;
+    }
+    sb->data = grown;
+    sb->cap = new_cap;
+
+    int w2 = vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap_copy);
+    va_end(ap_copy);
+    if (w2 < 0 || sb->len + (size_t)w2 >= sb->cap) {
+        sb->oom = 1;
+        return -1;
+    }
+    sb->len += (size_t)w2;
+    return 0;
+}
+
+int sb_check_oom(strbuf_t *sb) {
+    return (sb && sb->oom) ? -1 : 0;
+}
+
+void send_sb_json(int client_fd, strbuf_t *sb) {
+    if (!sb || sb->oom || !sb->data) {
+        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha de memoria\"}");
+    } else {
+        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb->data, sb->len);
+    }
+    sb_free(sb);
 }
 
 void json_escape(const char *src, char *dst, size_t dst_len) {
+    if (!dst || dst_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
     size_t j = 0;
     for (size_t i = 0; src[i] != '\0' && j + 2 < dst_len; i++) {
         unsigned char c = (unsigned char)src[i];
         if (c == '"' || c == '\\') {
             dst[j++] = '\\';
             dst[j++] = (char)c;
+        } else if (c == '\n') {
+            dst[j++] = '\\';
+            dst[j++] = 'n';
+        } else if (c == '\r') {
+            dst[j++] = '\\';
+            dst[j++] = 'r';
+        } else if (c == '\t') {
+            dst[j++] = '\\';
+            dst[j++] = 't';
         } else if (c >= 0x20) {
             dst[j++] = (char)c;
         }
     }
     dst[j] = '\0';
+}
+
+int is_valid_title_id(const char *tid, size_t min_len, size_t max_len) {
+    if (!tid) return 0;
+    size_t len = strlen(tid);
+    if (len < min_len || len > max_len) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)tid[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok) return 0;
+    }
+    return 1;
 }
 
 static int hex_v(char c) {
@@ -127,7 +239,7 @@ int extract_query_param(const char *req, const char *key, char *out, size_t out_
         if (seg_len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
             const char *val = p + klen + 1;
             size_t vlen = (size_t)(seg_end - val);
-            char raw[512];
+            char raw[2048];
             if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
             memcpy(raw, val, vlen);
             raw[vlen] = '\0';
@@ -135,6 +247,34 @@ int extract_query_param(const char *req, const char *key, char *out, size_t out_
             return 0;
         }
         p = amp ? (amp + 1) : q_end;
+    }
+    return -1;
+}
+
+int extract_form_param(const char *body, const char *key, char *out, size_t out_len) {
+    if (!body || !key || !out || out_len == 0) return -1;
+    out[0] = '\0';
+
+    const char *p = body;
+    size_t klen = strlen(key);
+
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        const char *seg_end = amp ? amp : p + strlen(p);
+        size_t seg_len = (size_t)(seg_end - p);
+
+        if (seg_len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *val = p + klen + 1;
+            size_t vlen = (size_t)(seg_end - val);
+            char raw[2048];
+            if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+            memcpy(raw, val, vlen);
+            raw[vlen] = '\0';
+            url_decode(raw, out, out_len);
+            return 0;
+        }
+        if (!amp) break;
+        p = amp + 1;
     }
     return -1;
 }
@@ -151,7 +291,15 @@ void send_http_bytes(int fd, const char *status, const char *ctype, const char *
         "%s\r\n",
         status, ctype, len, extra_hdrs ? extra_hdrs : ""
     );
-    if (hlen > 0) send(fd, hdr, (size_t)hlen, 0);
+    if (hlen > 0) {
+        size_t hsent = 0;
+        size_t htot = (size_t)hlen;
+        while (hsent < htot) {
+            ssize_t n = send(fd, hdr + hsent, htot - hsent, 0);
+            if (n <= 0) return;
+            hsent += (size_t)n;
+        }
+    }
 
     const char *ptr = (const char *)body;
     size_t sent = 0;
