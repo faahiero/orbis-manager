@@ -1062,12 +1062,19 @@ static int do_backup_save(const char *user, const char *title_id,
         tar_path, decrypted, sha_hex);
     *out_http_status = status;
 
-    if (status == 200 || status == 201) {
-        set_sync_status(1, "uploaded", NULL);
-        orbis_log_add("AUTOSYNC", "Upload OK: %s (%s) %llu B %s",
+    if (status == 201) {
+        set_sync_status(1, "stored", NULL);
+        orbis_log_add("AUTOSYNC", "Backup enviado: %s (%s) %llu B %s",
                       title_id, user, *out_bytes, decrypted ? "dec" : "raw");
         char msg[128];
-        snprintf(msg, sizeof(msg), "Auto-Sync: backup enviado (%s)", title_id);
+        snprintf(msg, sizeof(msg), "Auto-Sync: backup enviado (%s)", game_name[0] ? game_name : title_id);
+        orbis_notify(msg);
+        rc = 0;
+    } else if (status == 200) {
+        set_sync_status(1, "unchanged", NULL);
+        orbis_log_add("AUTOSYNC", "Save sem alteracoes (dedup): %s (%s)", title_id, user);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Auto-Sync: save sem alteracoes (%s)", game_name[0] ? game_name : title_id);
         orbis_notify(msg);
         rc = 0;
     } else if (status < 0) {
@@ -1359,14 +1366,15 @@ void autosync_handle_backup(int client_fd, const char *req, const char *body) {
         return;
     }
 
+    const char *res_status = (http_status == 200) ? "unchanged" : "stored";
     char esc_tid[32], esc_user[32], resp[512];
     json_escape(tid, esc_tid, sizeof(esc_tid));
     json_escape(user, esc_user, sizeof(esc_user));
     snprintf(
         resp, sizeof(resp),
-        "{\"ok\":true,\"status\":\"uploaded\",\"title_id\":\"%s\",\"user\":\"%s\","
+        "{\"ok\":true,\"status\":\"%s\",\"http_status\":%d,\"title_id\":\"%s\",\"user\":\"%s\","
         "\"sha256\":\"%s\",\"bytes\":%llu,\"decrypted\":%s}",
-        esc_tid, esc_user, sha_hex, bytes, decrypted ? "true" : "false");
+        res_status, http_status, esc_tid, esc_user, sha_hex, bytes, decrypted ? "true" : "false");
     send_http_json(client_fd, "200 OK", resp);
 }
 

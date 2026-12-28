@@ -117,8 +117,9 @@ export function SavesTab({
   const [enabled, setEnabled] = useState(false);
   const [meta, setMeta] = useState({ last_sync_ts: null, last_error: '', last_status: '' });
 
-  // Card 2: Local backup busy state keyed by "user:title_id"
+  // Card 2: Local backup busy state & last result keyed by "user:title_id"
   const [backupBusyKey, setBackupBusyKey] = useState('');
+  const [backupResults, setBackupResults] = useState({});
 
   // Card 3: Remote saves & restore state
   const [remoteLoading, setRemoteLoading] = useState(false);
@@ -371,11 +372,16 @@ export function SavesTab({
         notify(d.error || `Jogo ${saveRow.title_id} em execução! Feche o jogo antes de fazer backup.`);
       } else if (r.ok && d.ok) {
         const st = String(d.status || '').toLowerCase();
-        if (st.includes('unchanged') || st.includes('noop') || st.includes('skip') || st.includes('sem')) {
-          notify(`Sem alterações em ${saveRow.title_id}`);
+        const isUnchanged = st.includes('unchanged') || st.includes('noop') || st.includes('skip') || st.includes('sem');
+        setBackupResults((prev) => ({
+          ...prev,
+          [key]: isUnchanged ? 'unchanged' : 'stored',
+        }));
+        if (isUnchanged) {
+          notify(`Sem alterações em ${saveRow.title || saveRow.title_id} (já sincronizado)`);
         } else {
           const sz = typeof d.bytes === 'number' ? ` (${safeFmtSize(d.bytes)})` : '';
-          notify(`Backup enviado: ${saveRow.title_id}${sz}`);
+          notify(`Backup enviado: ${saveRow.title || saveRow.title_id}${sz}`);
         }
         fetchRemote(true);
       } else {
@@ -782,6 +788,12 @@ export function SavesTab({
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <span className="om-pill blue mono">{s.title_id}</span>
                           {sysDir && <span className="om-pill">Sistema</span>}
+                          {backupResults[rowKey] === 'unchanged' && (
+                            <span className="om-pill" title="Último Backup LAN idêntico ao servidor (SHA-256)">Sem alterações</span>
+                          )}
+                          {backupResults[rowKey] === 'stored' && (
+                            <span className="om-pill ok" title="Novo backup enviado ao servidor">Enviado</span>
+                          )}
                         </div>
                       </td>
                       <td>
