@@ -836,7 +836,7 @@ static void read_sfo_metadata(const char *save_dir, const char *title_id,
                               bool *out_decrypted, char *game_name, size_t name_len,
                               char *app_ver, size_t ver_len) {
     *out_decrypted = false;
-    snprintf(game_name, name_len, "%s", title_id);
+    game_name[0] = '\0';
     app_ver[0] = '\0';
 
     char sfo_path[AS_PATH_MAX];
@@ -853,6 +853,7 @@ static void read_sfo_metadata(const char *save_dir, const char *title_id,
             }
             free(buf);
         }
+        if (game_name[0] == '\0') snprintf(game_name, name_len, "%s", title_id);
         return;
     }
 
@@ -897,6 +898,9 @@ static void read_sfo_metadata(const char *save_dir, const char *title_id,
                 return;
             }
         }
+    }
+    if (game_name[0] == '\0') {
+        snprintf(game_name, name_len, "%s", title_id);
     }
 }
 
