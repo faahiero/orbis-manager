@@ -5,6 +5,7 @@ OrbisMgr-host.dSYM/
 backend/include/assets.h
 helper/build/
 helper/*.prx
+backend/vendor/sqlite3/*.o
 
 # Frontend dependencies & build
 frontend/node_modules/

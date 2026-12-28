@@ -106,6 +106,7 @@ export function SavesTab({
   const [healthState, setHealthState] = useState('untested'); // 'untested' | 'online' | 'offline'
   const [healthDetail, setHealthDetail] = useState('');
   const [helperOnline, setHelperOnline] = useState(null); // null | true | false
+  const [pfsNative, setPfsNative] = useState(null); // null | true | false
 
   const [serverIp, setServerIp] = useState('');
   const [serverPort, setServerPort] = useState('8095');
@@ -118,9 +119,10 @@ export function SavesTab({
   const [enabled, setEnabled] = useState(false);
   const [meta, setMeta] = useState({ last_sync_ts: null, last_error: '', last_status: '' });
 
-  // Card 2: Local backup busy state & last result keyed by "user:title_id"
+  // Card 2: Local backup busy state, slot choice & last result keyed by "user:title_id"
   const [backupBusyKey, setBackupBusyKey] = useState('');
   const [backupResults, setBackupResults] = useState({});
+  const [selectedSlots, setSelectedSlots] = useState({});
 
   // Card 3: Remote saves & restore state
   const [remoteLoading, setRemoteLoading] = useState(false);
@@ -136,6 +138,7 @@ export function SavesTab({
 
   const [targetUserMode, setTargetUserMode] = useState(''); // user id or '__custom__'
   const [customUser, setCustomUser] = useState('');
+  const [targetDirName, setTargetDirName] = useState('');
   const [autoResign, setAutoResign] = useState(true);
   const [resignAid, setResignAid] = useState('');
 
@@ -272,6 +275,9 @@ export function SavesTab({
       const r = await fetch('/api/autosync/health', { cache: 'no-store' });
       const d = await parseJsonSafe(r);
       if (reqId !== healthReqRef.current) return;
+      if (typeof d.pfs_native === 'boolean') {
+        setPfsNative(d.pfs_native);
+      }
       if (typeof d.helper_online === 'boolean') {
         setHelperOnline(d.helper_online);
       }
@@ -366,8 +372,10 @@ export function SavesTab({
     }
   };
 
-  const handleBackupLan = async (saveRow) => {
+  const handleBackupLan = async (saveRow, explicitDirName = '') => {
     const key = `${saveRow.user}:${saveRow.title_id}`;
+    const slots = Array.isArray(saveRow.slots) ? saveRow.slots : [];
+    const chosenSlot = explicitDirName || selectedSlots[key] || (slots.length > 0 ? slots[0] : '');
     setBackupBusyKey(key);
     try {
       const r = await fetch('/api/autosync/backup', {
@@ -376,6 +384,7 @@ export function SavesTab({
         body: toFormBody({
           user: saveRow.user,
           title_id: saveRow.title_id,
+          dir_name: chosenSlot,
           force: '0',
         }),
       });
@@ -385,15 +394,17 @@ export function SavesTab({
       } else if (r.ok && d.ok) {
         const st = String(d.status || '').toLowerCase();
         const isUnchanged = st.includes('unchanged') || st.includes('noop') || st.includes('skip') || st.includes('sem');
+        const modeTag = d.decrypted ? 'descriptografado' : 'Raw PFS';
         setBackupResults((prev) => ({
           ...prev,
-          [key]: isUnchanged ? 'unchanged' : 'stored',
+          [key]: isUnchanged ? 'unchanged' : (d.decrypted ? 'stored_dec' : 'stored'),
         }));
+        const slotSuffix = chosenSlot ? ` [${chosenSlot}]` : '';
         if (isUnchanged) {
-          notify(`Sem alterações em ${saveRow.title || saveRow.title_id} (já sincronizado)`);
+          notify(`Sem alterações em ${saveRow.title || saveRow.title_id}${slotSuffix} (${modeTag})`);
         } else {
           const sz = typeof d.bytes === 'number' ? ` (${safeFmtSize(d.bytes)})` : '';
-          notify(`Backup enviado: ${saveRow.title || saveRow.title_id}${sz}`);
+          notify(`Backup enviado: ${saveRow.title || saveRow.title_id}${slotSuffix}${sz} • ${modeTag}`);
         }
         fetchRemote(true);
       } else {
@@ -404,6 +415,18 @@ export function SavesTab({
     } finally {
       setBackupBusyKey('');
       fetchConfig(true, true);
+    }
+  };
+
+  const handleBackupAllSlots = async (saveRow) => {
+    const slots = Array.isArray(saveRow.slots) ? saveRow.slots : [];
+    if (slots.length === 0) {
+      await handleBackupLan(saveRow);
+      return;
+    }
+    for (const slot of slots) {
+      // eslint-disable-next-line no-await-in-loop
+      await handleBackupLan(saveRow, slot);
     }
   };
 
@@ -443,6 +466,9 @@ export function SavesTab({
         setVersionsList(list);
         if (list.length > 0) {
           setSelectedVersion(formatVersionId(list[0]));
+          setTargetDirName(list[0].dir_name || '');
+        } else {
+          setTargetDirName('');
         }
       } else {
         setVersionsError(d.error || 'Erro ao carregar versões remotas');
@@ -521,6 +547,7 @@ export function SavesTab({
       ? snapshot.user
       : (targetUserMode === '__custom__' ? customUser : targetUserMode).trim();
     const version = useSnapshot ? snapshot.version : selectedVersion;
+    const dirName = useSnapshot ? String(snapshot.dir_name || '') : targetDirName.trim();
     const resignFlag = useSnapshot ? Boolean(snapshot.auto_resign) : autoResign;
     const aid = useSnapshot ? String(snapshot.resign_aid || '') : resignAid.trim();
 
@@ -533,6 +560,10 @@ export function SavesTab({
     }
     if (!effectiveUser) {
       setRestoreError('Informe o usuário local de destino.');
+      return;
+    }
+    if (dirName && !/^[a-zA-Z0-9_-]{1,31}$/.test(dirName)) {
+      setRestoreError('Nome do slot (dir_name) inválido. Use apenas letras, números, _ ou - (máx. 31).');
       return;
     }
     if (aid && (!/^[0-9a-fA-F]{16}$/.test(aid) || /^0{16}$/.test(aid) || /^[fF]{16}$/.test(aid))) {
@@ -553,6 +584,7 @@ export function SavesTab({
           user: effectiveUser,
           title_id: titleId,
           version,
+          dir_name: dirName,
           auto_resign: resignFlag ? '1' : '0',
           resign_aid: aid,
           force: forceFlag ? '1' : '0',
@@ -566,6 +598,7 @@ export function SavesTab({
           title_id: titleId,
           user: effectiveUser,
           version,
+          dir_name: dirName,
           auto_resign: resignFlag,
           resign_aid: aid,
           message: d.error || 'Save local já existe. Deseja sobrescrever com backup de segurança?',
@@ -583,8 +616,13 @@ export function SavesTab({
       if (r.ok && d.ok) {
         setOverwritePrompt(null);
         setRestoreError('');
-        const extra = d.resigned ? ' (resigned)' : '';
-        notify(`Save ${titleId} restaurado para ${effectiveUser}${extra}`);
+        const tags = [];
+        if (d.mode === 'decrypted') tags.push('descriptografado');
+        if (d.offline) tags.push('offline');
+        else if (d.resigned) tags.push('resigned');
+        if (d.db_updated) tags.push('savedata.db');
+        const extra = tags.length > 0 ? ` (${tags.join(', ')})` : '';
+        notify(`Save ${titleId}${d.dir_name ? ` [${d.dir_name}]` : ''} restaurado para ${effectiveUser}${extra}`);
         if (typeof onRefresh === 'function') onRefresh();
         fetchConfig(true, true);
       } else {
@@ -628,13 +666,18 @@ export function SavesTab({
               <span className="om-as-dot" style={{ background: healthDotColor }} />
               {healthPillLabel}
             </span>
-            {helperOnline === true && (
-              <span className="om-pill ok" title="Helper de saves ativo em 127.0.0.1:7079 (backup/restore descriptografado)">
+            {pfsNative === true && (
+              <span className="om-pill ok" title="Montagem PFS nativa ativa via /dev/sbl_srv + libSceFsInternalForVsh.sprx (100% independente do Apollo)">
+                PFS Nativo Ativo
+              </span>
+            )}
+            {pfsNative !== true && helperOnline === true && (
+              <span className="om-pill ok" title="Helper de saves ativo (backup/restore descriptografado)">
                 Save Helper Ativo
               </span>
             )}
-            {helperOnline === false && (
-              <span className="om-pill warn" title="Helper de saves inativo — backups locais serão feitos em Raw PFS">
+            {(pfsNative === false && helperOnline === false) && (
+              <span className="om-pill warn" title="Montagem PFS indisponível — backups locais serão feitos em Raw PFS">
                 Modo Raw PFS
               </span>
             )}
@@ -845,19 +888,48 @@ export function SavesTab({
                   const sysDir = isSystemSaveDir(s.title_id);
                   const rowKey = `${s.user}:${s.title_id}`;
                   const isBusy = backupBusyKey === rowKey;
+                  const slots = Array.isArray(s.slots) ? s.slots : [];
+                  const activeSlot = selectedSlots[rowKey] || (slots.length > 0 ? slots[0] : '');
                   return (
                     <tr key={`${rowKey}:${i}`}>
                       <td>
                         <strong>{s.user_name || s.user}</strong>{' '}
                         <span style={{ color: 'var(--muted)' }} className="mono">({s.user})</span>
                       </td>
-                      <td>{s.title || s.title_id}</td>
+                      <td>
+                        <div>{s.title || s.title_id}</div>
+                        {slots.length > 1 && (
+                          <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>{slots.length} slots:</span>
+                            <select
+                              className="om-input mono"
+                              style={{ padding: '2px 6px', fontSize: 12, width: 'auto', minWidth: 120 }}
+                              value={activeSlot}
+                              onChange={(e) =>
+                                setSelectedSlots((prev) => ({ ...prev, [rowKey]: e.target.value }))
+                              }
+                            >
+                              {slots.map((slot) => (
+                                <option key={slot} value={slot}>{slot}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                        {slots.length === 1 && (
+                          <div style={{ fontSize: 11.5, color: 'var(--muted)' }} className="mono">
+                            Slot: {slots[0]}
+                          </div>
+                        )}
+                      </td>
                       <td>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <span className="om-pill blue mono">{s.title_id}</span>
                           {sysDir && <span className="om-pill">Sistema</span>}
                           {backupResults[rowKey] === 'unchanged' && (
                             <span className="om-pill" title="Último Backup LAN idêntico ao servidor (SHA-256)">Sem alterações</span>
+                          )}
+                          {backupResults[rowKey] === 'stored_dec' && (
+                            <span className="om-pill ok" title="Backup descriptografado enviado ao servidor">Enviado (Dec)</span>
                           )}
                           {backupResults[rowKey] === 'stored' && (
                             <span className="om-pill ok" title="Novo backup enviado ao servidor">Enviado</span>
@@ -879,6 +951,17 @@ export function SavesTab({
                           >
                             {isBusy ? 'Enviando...' : 'Backup LAN'}
                           </button>
+                          {slots.length > 1 && (
+                            <button
+                              type="button"
+                              className="om-btn"
+                              disabled={sysDir || isBusy || (backupBusyKey !== '' && !isBusy)}
+                              title={`Enviar todos os ${slots.length} slots para o servidor`}
+                              onClick={() => handleBackupAllSlots(s)}
+                            >
+                              Backup Todos
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="om-btn"
@@ -1068,7 +1151,10 @@ export function SavesTab({
                       className="om-input mono"
                       value={selectedVersion}
                       onChange={(e) => {
-                        setSelectedVersion(e.target.value);
+                        const nv = e.target.value;
+                        setSelectedVersion(nv);
+                        const found = versionsList.find((item) => formatVersionId(item) === nv);
+                        setTargetDirName(found?.dir_name || '');
                         setOverwritePrompt(null);
                         setRestoreError('');
                       }}
@@ -1121,6 +1207,22 @@ export function SavesTab({
                       />
                     </label>
                   )}
+
+                  <label className="om-as-field">
+                    <span>Slot / dir_name (opcional)</span>
+                    <input
+                      className="om-input mono"
+                      type="text"
+                      maxLength={31}
+                      value={targetDirName}
+                      onChange={(e) => {
+                        setTargetDirName(e.target.value);
+                        setOverwritePrompt(null);
+                        setRestoreError('');
+                      }}
+                      placeholder="Auto (do backup)"
+                    />
+                  </label>
 
                   <label className="om-as-field">
                     <span>Account ID explícito (16 hex, opcional)</span>

@@ -1,6 +1,52 @@
 #include "sfo.h"
+#include "sha256.h"
 
 #include <string.h>
+
+static const uint8_t SFO_PSID_HMAC_KEY[16] = {
+    0x13, 0xD1, 0xDF, 0x06, 0x75, 0xC9, 0xFD, 0x95,
+    0x0A, 0x17, 0xE5, 0x64, 0xC2, 0x77, 0x7F, 0x2C
+};
+
+static void write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void hmac_sha256(const uint8_t *key, size_t key_len,
+                        const uint8_t *msg, size_t msg_len,
+                        uint8_t out[32]) {
+    uint8_t k_pad[64];
+    memset(k_pad, 0, sizeof(k_pad));
+    if (key_len > sizeof(k_pad)) {
+        AutoSyncSha256 kctx;
+        autosync_sha256_init(&kctx);
+        autosync_sha256_update(&kctx, key, key_len);
+        autosync_sha256_final(&kctx, k_pad);
+    } else {
+        memcpy(k_pad, key, key_len);
+    }
+
+    uint8_t ipad[64], opad[64];
+    for (size_t i = 0; i < 64; i++) {
+        ipad[i] = k_pad[i] ^ 0x36u;
+        opad[i] = k_pad[i] ^ 0x5cu;
+    }
+
+    uint8_t inner[32];
+    AutoSyncSha256 ctx;
+    autosync_sha256_init(&ctx);
+    autosync_sha256_update(&ctx, ipad, sizeof(ipad));
+    autosync_sha256_update(&ctx, msg, msg_len);
+    autosync_sha256_final(&ctx, inner);
+
+    autosync_sha256_init(&ctx);
+    autosync_sha256_update(&ctx, opad, sizeof(opad));
+    autosync_sha256_update(&ctx, inner, sizeof(inner));
+    autosync_sha256_final(&ctx, out);
+}
 
 #define SFO_HEADER_SIZE 20u
 #define SFO_ENTRY_SIZE  16u
@@ -170,7 +216,10 @@ int autosync_sfo_parse(const uint8_t *buf, size_t size, AutoSyncSfoInfo *out) {
     bool seen_title_id = false;
     bool seen_title = false;
     bool seen_maintitle = false;
+    bool seen_subtitle = false;
+    bool seen_detail = false;
     bool seen_savedata_dir = false;
+    bool seen_savedata_blocks = false;
     bool seen_app_ver = false;
     bool seen_category = false;
     bool seen_account_id = false;
@@ -198,11 +247,35 @@ int autosync_sfo_parse(const uint8_t *buf, size_t size, AutoSyncSfoInfo *out) {
             if (ev.data_fmt == SFO_FMT_UTF8) {
                 copy_cstr_bounded(out->maintitle, sizeof(out->maintitle), val, ev.data_len);
             }
+        } else if (strcmp(ev.key, "SUBTITLE") == 0) {
+            if (seen_subtitle) return -1;
+            seen_subtitle = true;
+            if (ev.data_fmt == SFO_FMT_UTF8) {
+                copy_cstr_bounded(out->subtitle, sizeof(out->subtitle), val, ev.data_len);
+            }
+        } else if (strcmp(ev.key, "DETAIL") == 0) {
+            if (seen_detail) return -1;
+            seen_detail = true;
+            if (ev.data_fmt == SFO_FMT_UTF8) {
+                copy_cstr_bounded(out->detail, sizeof(out->detail), val, ev.data_len);
+            }
         } else if (strcmp(ev.key, "SAVEDATA_DIRECTORY") == 0) {
             if (seen_savedata_dir) return -1;
             seen_savedata_dir = true;
             if (ev.data_fmt == SFO_FMT_UTF8) {
                 copy_cstr_bounded(out->savedata_dir, sizeof(out->savedata_dir), val, ev.data_len);
+            }
+        } else if (strcmp(ev.key, "SAVEDATA_BLOCKS") == 0) {
+            if (seen_savedata_blocks) return -1;
+            seen_savedata_blocks = true;
+            if (ev.data_len == 8) {
+                uint64_t lo = (uint64_t)read_le32(val);
+                uint64_t hi = (uint64_t)read_le32(val + 4);
+                out->savedata_blocks = lo | (hi << 32);
+                out->has_savedata_blocks = true;
+            } else if (ev.data_len == 4) {
+                out->savedata_blocks = (uint64_t)read_le32(val);
+                out->has_savedata_blocks = true;
             }
         } else if (strcmp(ev.key, "APP_VER") == 0) {
             if (seen_app_ver) return -1;
@@ -268,6 +341,50 @@ int autosync_sfo_patch_account_id(uint8_t *buf, size_t size, const char *account
     }
 
     memcpy(buf + target_off, new_aid_le, 8u);
+    return 0;
+}
+
+static int find_params_entry(const uint8_t *buf, size_t size, size_t *out_off, uint32_t *out_len) {
+    uint32_t key_start = 0, data_start = 0, entries = 0;
+    if (validate_header(buf, size, &key_start, &data_start, &entries) != 0) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < entries; i++) {
+        SfoEntryView ev;
+        if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return -1;
+        if (strcmp(ev.key, "PARAMS") == 0) {
+            if (ev.data_len < 0x74u) return 1;
+            *out_off = ev.abs_off;
+            *out_len = ev.data_len;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int autosync_sfo_patch_params_user_id(uint8_t *buf, size_t size, uint32_t user_id) {
+    size_t off = 0;
+    uint32_t len = 0;
+    int rc = find_params_entry(buf, size, &off, &len);
+    if (rc != 0) return rc;
+    uint8_t *p = buf + off;
+    write_le32(p + 0x04, user_id);
+    /* Ensure title_id_2 mirrors title_id_1 and clear fake_owner / corrupt_flag */
+    memcpy(p + 0x3C, p + 0x2C, 0x10u);
+    write_le32(p + 0x58, 0u);
+    write_le32(p + 0x70, 0u);
+    return 0;
+}
+
+int autosync_sfo_patch_params_psid(uint8_t *buf, size_t size, const uint8_t psid[16]) {
+    if (!psid) return -1;
+    size_t off = 0;
+    uint32_t len = 0;
+    int rc = find_params_entry(buf, size, &off, &len);
+    if (rc != 0) return rc;
+    uint8_t digest[32];
+    hmac_sha256(SFO_PSID_HMAC_KEY, sizeof(SFO_PSID_HMAC_KEY), psid, 16u, digest);
+    memcpy(buf + off + 0x08, digest, 32u);
     return 0;
 }
 

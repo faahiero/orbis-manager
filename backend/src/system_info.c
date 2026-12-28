@@ -1,5 +1,6 @@
 #include "system_info.h"
 #include "log.h"
+#include "ps4_pfs.h"
 #include "orbis_common.h"
 
 #include <sys/types.h>
@@ -502,9 +503,18 @@ void sys_append_saves_json(strbuf_t *sb) {
             json_escape(s->d_name, esc_t, sizeof(esc_t));
             json_escape(tname, esc_tn, sizeof(esc_tn));
             json_escape(full, esc_p, sizeof(esc_p));
+            char slots[PS4_PFS_MAX_SLOTS][32];
+            int scount = 0;
+            (void)ps4_pfs_list_slots(u->d_name, s->d_name, slots, PS4_PFS_MAX_SLOTS, &scount);
             sb_appendf(sb,
-                       "%s{\"user\":\"%s\",\"user_name\":\"%s\",\"title_id\":\"%s\",\"title\":\"%s\",\"path\":\"%s\"}",
+                       "%s{\"user\":\"%s\",\"user_name\":\"%s\",\"title_id\":\"%s\",\"title\":\"%s\",\"path\":\"%s\",\"slots\":[",
                        added > 0 ? "," : "", esc_u, esc_un, esc_t, esc_tn, esc_p);
+            for (int k = 0; k < scount; k++) {
+                char esc_slot[64];
+                json_escape(slots[k], esc_slot, sizeof(esc_slot));
+                sb_appendf(sb, "%s\"%s\"", k > 0 ? "," : "", esc_slot);
+            }
+            sb_appendf(sb, "]}");
             added++;
         }
         closedir(sd);

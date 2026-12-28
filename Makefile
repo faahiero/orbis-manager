@@ -27,6 +27,7 @@ SRCS := \
 	backend/src/payloads.c \
 	backend/src/pkg_mgr.c \
 	backend/src/autosync.c \
+	backend/src/ps4_pfs.c \
 	backend/autosync/config.c \
 	backend/autosync/http_client.c \
 	backend/autosync/sfo.c \
@@ -34,6 +35,15 @@ SRCS := \
 	backend/autosync/sha256.c \
 	backend/autosync/resign_rules.c \
 	backend/src/http_server.c
+
+SQLITE_SRC   := backend/vendor/sqlite3/sqlite3.c
+SQLITE_FLAGS := -O2 -w -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED \
+                -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+                -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_TRACE \
+                -Wno-unused-command-line-argument
+
+SQLITE_PS4_OBJ  := backend/vendor/sqlite3/sqlite3-ps4.o
+SQLITE_HOST_OBJ := backend/vendor/sqlite3/sqlite3-host.o
 
 CFLAGS       += -Wall -Werror -O2 -g -pthread -Ibackend/include -Wno-unused-command-line-argument
 ELF_LDFLAGS  := -lSceUserService
@@ -58,14 +68,20 @@ backend/include/assets.h: $(FRONTEND_SRCS)
 	cd frontend && npm run build
 	python3 scripts/embed_assets.py frontend/dist backend/include/assets.h
 
-$(ELF): check-ps4-sdk $(SRCS) backend/include/assets.h
-	$(CC) $(CFLAGS) -o $@ $(SRCS) $(ELF_LDFLAGS)
+$(SQLITE_PS4_OBJ): $(SQLITE_SRC)
+	$(CC) $(SQLITE_FLAGS) -c $< -o $@
 
-host: assets $(SRCS)
-	$(HOST_CC) -DHOST_SIM $(CFLAGS) -o $(HOST_BIN) $(SRCS) $(HOST_LDFLAGS)
+$(SQLITE_HOST_OBJ): $(SQLITE_SRC)
+	$(HOST_CC) $(SQLITE_FLAGS) -c $< -o $@
+
+$(ELF): check-ps4-sdk $(SRCS) $(SQLITE_PS4_OBJ) backend/include/assets.h
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(SQLITE_PS4_OBJ) $(ELF_LDFLAGS)
+
+host: assets $(SRCS) $(SQLITE_HOST_OBJ)
+	$(HOST_CC) -DHOST_SIM $(CFLAGS) -o $(HOST_BIN) $(SRCS) $(SQLITE_HOST_OBJ) $(HOST_LDFLAGS)
 
 clean:
-	rm -f $(ELF) $(HOST_BIN) backend/include/assets.h
+	rm -f $(ELF) $(HOST_BIN) $(SQLITE_PS4_OBJ) $(SQLITE_HOST_OBJ) backend/include/assets.h
 
 test: check-ps4-sdk $(ELF)
 	$(PS4_DEPLOY) -h $(PS4_HOST) -p $(PS4_PORT) $(ELF)
