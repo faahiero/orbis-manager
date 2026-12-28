@@ -202,13 +202,20 @@ static void *pkg_install_worker(void *arg) {
             snprintf(msg, sizeof(msg), "Instalando PKG:\n%s", base ? base + 1 : path);
             orbis_notify(msg);
 
-            rc = p_sceAppInstUtilAppInstallPkg ? p_sceAppInstUtilAppInstallPkg(path, NULL) : -1;
+            char install_path[512];
+            if (strncmp(path, "/data/", 6) == 0) {
+                snprintf(install_path, sizeof(install_path), "/user%s", path);
+            } else {
+                snprintf(install_path, sizeof(install_path), "%s", path);
+            }
+
+            rc = p_sceAppInstUtilAppInstallPkg ? p_sceAppInstUtilAppInstallPkg(install_path, NULL) : -1;
             if (rc == 0) {
-                orbis_log_add("PKG", "PKG instalado com sucesso: %s", path);
-                snprintf(msg, sizeof(msg), "PKG instalado:\n%s", base ? base + 1 : path);
+                orbis_log_add("PKG", "PKG instalado com sucesso: %s", install_path);
+                snprintf(msg, sizeof(msg), "PKG instalado:\n%s", base ? base + 1 : install_path);
                 orbis_notify(msg);
             } else {
-                orbis_log_add("ERR", "Falha ao instalar PKG (%s): 0x%08x", path, rc);
+                orbis_log_add("ERR", "Falha ao instalar PKG (%s): 0x%08x", install_path, rc);
             }
         }
 #endif
@@ -224,7 +231,8 @@ static void *pkg_install_worker(void *arg) {
                 orbis_log_add("PKG", "PKG removido apos instalacao: %s", path);
             }
 #else
-            if (strncmp(path, "/data/", 6) == 0 && unlink(path) == 0) {
+            if ((strncmp(path, "/data/", 6) == 0 || strncmp(path, "/user/data/", 11) == 0) &&
+                unlink(path) == 0) {
                 orbis_log_add("PKG", "PKG removido apos instalacao: %s", path);
             }
 #endif
