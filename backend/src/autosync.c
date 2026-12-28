@@ -1753,3 +1753,44 @@ int autosync_backup_title_all_users(const char *title_id) {
     pthread_mutex_unlock(&g_io_lock);
     return uploaded > 0 ? 0 : -1;
 }
+
+void autosync_handle_delete(int client_fd, const char *req, const char *body) {
+    char tid[32] = "", ver[160] = "";
+    get_param_either(req, body, "title_id", tid, sizeof(tid));
+    get_param_either(req, body, "version", ver, sizeof(ver));
+
+    if (!is_valid_save_title_id(tid)) {
+        send_error_json(client_fd, "400 Bad Request", 0, "title_id invalido");
+        return;
+    }
+    if (!is_valid_version_id(ver)) {
+        send_error_json(client_fd, "400 Bad Request", 0, "version invalido");
+        return;
+    }
+
+    AutoSyncConfig cfg;
+    get_cfg_copy(&cfg);
+    int http_status = autosync_http_delete_save(&cfg, tid, ver[0] ? ver : NULL);
+    if (http_status != 200) {
+        const char *st = (http_status > 0) ? map_remote_http_status(http_status) : "502 Bad Gateway";
+        const char *msg = (http_status == 404)
+                              ? "Backup remoto nao encontrado"
+                              : (http_status < 0 ? "Servidor Auto-Sync inacessivel" : "Falha ao excluir backup remoto");
+        send_error_json(client_fd, st, http_status, msg);
+        return;
+    }
+
+    if (ver[0]) {
+        orbis_log_add("AUTOSYNC", "Versao remota excluida: %s (%s)", tid, ver);
+    } else {
+        orbis_log_add("AUTOSYNC", "Backups remotos excluidos: %s", tid);
+    }
+    char esc_tid[32], esc_ver[256], resp[512];
+    json_escape(tid, esc_tid, sizeof(esc_tid));
+    json_escape(ver, esc_ver, sizeof(esc_ver));
+    snprintf(
+        resp, sizeof(resp),
+        "{\"ok\":true,\"deleted\":true,\"title_id\":\"%s\",\"version\":\"%s\"}",
+        esc_tid, esc_ver);
+    send_http_json(client_fd, "200 OK", resp);
+}

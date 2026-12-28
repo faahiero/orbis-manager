@@ -141,6 +141,8 @@ export function SavesTab({
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState('');
   const [overwritePrompt, setOverwritePrompt] = useState(null); // { title_id, user, version, auto_resign, resign_aid, message }
+  const [deletePrompt, setDeletePrompt] = useState(null); // { title_id, game_name, version }
+  const [deleting, setDeleting] = useState(false);
 
   const versionsReqRef = useRef(0);
   const restoreReqRef = useRef(0);
@@ -446,7 +448,7 @@ export function SavesTab({
   };
 
   const closeRestorePanel = () => {
-    if (restoring) return;
+    if (restoring || deleting) return;
     versionsReqRef.current += 1;
     setSelectedGame(null);
     setVersionsList([]);
@@ -454,6 +456,52 @@ export function SavesTab({
     setVersionsError('');
     setRestoreError('');
     setOverwritePrompt(null);
+    setDeletePrompt(null);
+  };
+
+  const performDeleteRemote = async (prompt) => {
+    if (!prompt || deleting || restoring) return;
+    setDeleting(true);
+    try {
+      const r = await fetch('/api/autosync/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: toFormBody({
+          title_id: prompt.title_id,
+          version: prompt.version || '',
+        }),
+      });
+      const d = await parseJsonSafe(r);
+      if (r.ok && d.ok) {
+        notify(
+          prompt.version
+            ? `Versão excluída de ${prompt.game_name || prompt.title_id}`
+            : `Todos os backups remotos de ${prompt.game_name || prompt.title_id} foram excluídos`
+        );
+        setDeletePrompt(null);
+        await fetchRemote(true);
+        if (!prompt.version && selectedGame?.title_id === prompt.title_id) {
+          setSelectedGame(null);
+          setVersionsList([]);
+          setSelectedVersion('');
+          setOverwritePrompt(null);
+        } else if (prompt.version && selectedGame?.title_id === prompt.title_id) {
+          const remaining = versionsList.filter((v) => v.id !== prompt.version);
+          setVersionsList(remaining);
+          setSelectedVersion(remaining[0]?.id || '');
+          if (remaining.length === 0) {
+            setSelectedGame(null);
+            setOverwritePrompt(null);
+          }
+        }
+      } else {
+        notify(d.error || 'Erro ao excluir backup remoto');
+      }
+    } catch {
+      notify('Erro de rede ao excluir backup remoto');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const performRestore = async (forceFlag, snapshot = null) => {
@@ -902,20 +950,71 @@ export function SavesTab({
                         )}
                       </td>
                       <td>
-                        <button
-                          type="button"
-                          className={`om-btn ${isSelected ? 'primary' : ''}`}
-                          disabled={restoring}
-                          onClick={() => handleOpenVersions(g)}
-                        >
-                          {isSelected ? (versionsError ? 'Tentar Novamente' : 'Fechar Versões') : 'Ver Versões'}
-                        </button>
+                        <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className={`om-btn ${isSelected ? 'primary' : ''}`}
+                            disabled={restoring || deleting}
+                            onClick={() => handleOpenVersions(g)}
+                          >
+                            {isSelected ? (versionsError ? 'Tentar Novamente' : 'Fechar Versões') : 'Ver Versões'}
+                          </button>
+                          <button
+                            type="button"
+                            className="om-btn danger"
+                            disabled={restoring || deleting}
+                            title="Excluir todos os backups remotos deste jogo (não afeta o save no PS4)"
+                            onClick={() =>
+                              setDeletePrompt({
+                                title_id: g.title_id,
+                                game_name: g.game_name || g.title_id,
+                                version: '',
+                              })
+                            }
+                          >
+                            Excluir
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {deletePrompt && (
+          <div className="om-as-banner err" role="alertdialog" aria-label="Confirmar exclusão" style={{ marginTop: 12 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <strong>
+                {deletePrompt.version
+                  ? `Excluir esta versão remota de ${deletePrompt.game_name}?`
+                  : `Excluir TODOS os backups remotos de ${deletePrompt.game_name}?`}
+              </strong>
+              <span style={{ fontSize: 12.5, opacity: 0.9 }}>
+                ({deletePrompt.title_id}
+                {deletePrompt.version ? ` • versão ${deletePrompt.version}` : ''}) — O save local no PS4 não será afetado.
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="om-btn"
+                disabled={deleting}
+                onClick={() => setDeletePrompt(null)}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="om-btn danger"
+                disabled={deleting}
+                onClick={() => performDeleteRemote(deletePrompt)}
+              >
+                {deleting ? 'Excluindo...' : 'Confirmar Exclusão'}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1047,14 +1146,31 @@ export function SavesTab({
                     <span>Auto-Resign</span>
                   </label>
 
-                  <button
-                    type="button"
-                    className="om-btn primary"
-                    disabled={restoring || !selectedVersion}
-                    onClick={() => performRestore(0)}
-                  >
-                    {restoring ? 'Restaurando...' : 'Restaurar Save'}
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="om-btn danger"
+                      disabled={restoring || deleting || !selectedVersion}
+                      title="Excluir apenas a versão selecionada do servidor"
+                      onClick={() =>
+                        setDeletePrompt({
+                          title_id: selectedGame.title_id,
+                          game_name: selectedGame.game_name || selectedGame.title_id,
+                          version: selectedVersion,
+                        })
+                      }
+                    >
+                      Excluir Versão
+                    </button>
+                    <button
+                      type="button"
+                      className="om-btn primary"
+                      disabled={restoring || deleting || !selectedVersion}
+                      onClick={() => performRestore(0)}
+                    >
+                      {restoring ? 'Restaurando...' : 'Restaurar Save'}
+                    </button>
+                  </div>
                 </div>
 
                 {restoreError && (

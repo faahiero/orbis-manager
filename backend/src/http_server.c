@@ -483,7 +483,8 @@ static void handle_client(int client_fd) {
     if (route_is(req, "GET",  "/api/autosync/versions")) { autosync_handle_versions(client_fd, req); free(req); return; }
     if (route_is(req, "POST", "/api/autosync/config") ||
         route_is(req, "POST", "/api/autosync/backup") ||
-        route_is(req, "POST", "/api/autosync/restore")) {
+        route_is(req, "POST", "/api/autosync/restore") ||
+        route_is(req, "POST", "/api/autosync/delete")) {
         char body_buf[4096];
         if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
             free(req);
@@ -493,8 +494,10 @@ static void handle_client(int client_fd) {
             autosync_handle_post_config(client_fd, body_buf);
         else if (route_is(req, "POST", "/api/autosync/backup"))
             autosync_handle_backup(client_fd, req, body_buf);
-        else
+        else if (route_is(req, "POST", "/api/autosync/restore"))
             autosync_handle_restore(client_fd, req, body_buf);
+        else
+            autosync_handle_delete(client_fd, req, body_buf);
         free(req);
         return;
     }
@@ -503,7 +506,8 @@ static void handle_client(int client_fd) {
         uri_path_is(req, "/api/autosync/remote") ||
         uri_path_is(req, "/api/autosync/versions") ||
         uri_path_is(req, "/api/autosync/backup") ||
-        uri_path_is(req, "/api/autosync/restore")) {
+        uri_path_is(req, "/api/autosync/restore") ||
+        uri_path_is(req, "/api/autosync/delete")) {
         send_http_json(client_fd, "405 Method Not Allowed", "{\"ok\":false,\"error\":\"Metodo nao permitido para esta rota\"}");
         free(req);
         return;

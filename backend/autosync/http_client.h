@@ -93,6 +93,17 @@ int autosync_http_list_versions(
 );
 
 /*
+ * Remove um backup remoto via POST /api/saves/<TITLE_ID>/delete (opcionalmente ?version=...).
+ * Nunca altera saves locais do PS4.
+ * Retorna o código HTTP (ex.: 200, 404) ou < 0 em erro.
+ */
+int autosync_http_delete_save(
+    const AutoSyncConfig *cfg,
+    const char *title_id,
+    const char *version_id
+);
+
+/*
  * Baixa o save de GET /api/saves/<title_id>/download (opcionalmente ?version=...)
  * em streaming para um arquivo temporário (limite máximo de 256 MiB) e faz
  * rename atômico para dest_path.

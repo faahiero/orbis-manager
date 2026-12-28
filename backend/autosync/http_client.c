@@ -1187,3 +1187,50 @@ int autosync_http_download_file(
 ) {
     return autosync_http_download_file_ex(cfg, title_id, version_id, NULL, dest_path, NULL);
 }
+
+int autosync_http_delete_save(
+    const AutoSyncConfig *cfg,
+    const char *title_id,
+    const char *version_id
+) {
+    if (!cfg || !autosync_is_valid_title_id(title_id)) return -1;
+
+    char query[448];
+    query[0] = '\0';
+    if (version_id && version_id[0] != '\0') {
+        if (has_whitespace_or_control(version_id)) return -1;
+        char enc_ver[385];
+        if (autosync_url_encode(version_id, enc_ver, sizeof(enc_ver)) != 0) return -1;
+        int qn = snprintf(query, sizeof(query), "?version=%s", enc_ver);
+        if (qn < 0 || (size_t)qn >= sizeof(query)) return -1;
+    }
+
+    char auth_hdr[200];
+    char host_hdr[96];
+    if (build_auth_header(cfg, auth_hdr, sizeof(auth_hdr)) != 0 ||
+        format_host_header(cfg, host_hdr, sizeof(host_hdr)) != 0) {
+        return -1;
+    }
+
+    char req[1024];
+    int rlen = snprintf(
+        req, sizeof(req),
+        "POST /api/saves/%s/delete%s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "%s"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        title_id, query, host_hdr, auth_hdr);
+    if (rlen < 0 || (size_t)rlen >= sizeof(req)) return -1;
+
+    long long deadline_ms = 0;
+    int sock = connect_with_timeout(cfg, &deadline_ms);
+    if (sock < 0) return -1;
+
+    int status = -1;
+    if (send_all(sock, req, (size_t)rlen, deadline_ms) == 0) {
+        status = read_http_status_code(sock, deadline_ms);
+    }
+    clear_and_close_sock(sock);
+    return status;
+}
