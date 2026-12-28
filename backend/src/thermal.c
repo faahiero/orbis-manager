@@ -1,4 +1,5 @@
 #include "thermal.h"
+#include "autosync.h"
 #include "log.h"
 #include "orbis_common.h"
 #include "system_info.h"
@@ -140,6 +141,7 @@ static void *save_backup_worker(void *arg) {
     char *tid = (char *)arg;
     if (tid) {
         sys_backup_save_title(tid);
+        autosync_backup_title_all_users(tid);
         free(tid);
     }
     pthread_mutex_lock(&g_backup_lock);

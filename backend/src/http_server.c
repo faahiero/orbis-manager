@@ -1,5 +1,6 @@
 #include "http_server.h"
 #include "assets.h"
+#include "autosync.h"
 #include "file_mgr.h"
 #include "log.h"
 #include "orbis_common.h"
@@ -9,13 +10,16 @@
 #include "thermal.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,11 +27,7 @@
 #define BUF_SIZE    8192
 #define MAX_WORKERS 8
 
-/* Streaming endpoints get 5min timeout instead of 30s */
-#define STREAM_TIMEOUT_SEC  300
-#define DEFAULT_TIMEOUT_SEC 30
-
-static volatile int    g_running = 1;
+static _Atomic int     g_running = 1;
 static int             g_server_fd = -1;
 static time_t          g_start_time = 0;
 static pthread_mutex_t g_worker_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -43,10 +43,184 @@ static int route_is(const char *req, const char *method, const char *path) {
     return next == ' ' || next == '?';
 }
 
-/* Validate Origin/Referer/Host headers to prevent CSRF and DNS rebinding.
- * Returns 1 if valid, 0 if suspicious. */
+static int uri_path_is(const char *req, const char *path) {
+    const char *eol = strstr(req, "\r\n");
+    if (!eol) return 0;
+    const char *sp1 = memchr(req, ' ', (size_t)(eol - req));
+    if (!sp1) return 0;
+    const char *p = sp1 + 1;
+    size_t plen = strlen(path);
+    if ((size_t)(eol - p) < plen || strncmp(p, path, plen) != 0) return 0;
+    if ((size_t)(eol - p) == plen) return 1;
+    char next = p[plen];
+    return next == ' ' || next == '?';
+}
+
+/* Read bounded HTTP body for POST form endpoints (handles split TCP reads). */
+static int read_form_body(int client_fd, const char *req, size_t req_len,
+                          const char *hdr_end, char *out, size_t out_cap) {
+    if (!out || out_cap == 0 || !req || !hdr_end || hdr_end < req) return -1;
+    out[0] = '\0';
+
+    size_t content_len = 0;
+    int has_cl = 0;
+    const char *p = strstr(req, "\r\n");
+    if (!p || p > hdr_end) return -1;
+    p += 2;
+
+    while (p < hdr_end) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol > hdr_end) eol = hdr_end;
+        size_t line_len = (size_t)(eol - p);
+
+        if (line_len >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
+            return -1;
+        }
+        if (line_len >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            if (has_cl) return -1; /* Duplicate Content-Length */
+            const char *v = p + 15;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            char num[32];
+            size_t nlen = (size_t)(vend - v);
+            if (nlen == 0 || nlen >= sizeof(num)) return -1;
+            memcpy(num, v, nlen);
+            num[nlen] = '\0';
+            for (size_t i = 0; i < nlen; i++) {
+                if (num[i] < '0' || num[i] > '9') return -1;
+            }
+            errno = 0;
+            char *endp = NULL;
+            unsigned long parsed = strtoul(num, &endp, 10);
+            if (errno == ERANGE || !endp || *endp != '\0') return -1;
+            if (parsed >= out_cap) return -1;
+            content_len = (size_t)parsed;
+            has_cl = 1;
+        }
+        p = (eol < hdr_end) ? (eol + 2) : hdr_end;
+    }
+
+    const char *body_start = hdr_end + 4;
+    size_t hdr_bytes = (size_t)(body_start - req);
+    size_t avail = (req_len > hdr_bytes) ? (req_len - hdr_bytes) : 0;
+    if (has_cl && avail > content_len) avail = content_len;
+    if (avail >= out_cap) return -1;
+    if (avail > 0) memcpy(out, body_start, avail);
+    size_t got = avail;
+
+    if (has_cl) {
+        while (got < content_len) {
+            ssize_t more = recv(client_fd, out + got, content_len - got, 0);
+            if (more < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (more == 0) break;
+            got += (size_t)more;
+        }
+        if (got < content_len) return -1;
+    }
+    out[got] = '\0';
+    return 0;
+}
+
+static int read_form_body_or_400(int client_fd, const char *req, size_t req_len,
+                                 const char *hdr_end, char *out, size_t out_cap) {
+    if (read_form_body(client_fd, req, req_len, hdr_end, out, out_cap) != 0) {
+        send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Corpo da requisicao invalido\"}");
+        return -1;
+    }
+    return 0;
+}
+
+/* Parse authority (host[:port] or [ipv6][:port]) into host and effective port.
+ * Returns 0 on success, -1 on malformed input. */
+static int parse_authority(const char *auth, size_t auth_len,
+                           char *host_out, size_t host_cap,
+                           int *port_out, int default_port) {
+    if (!auth || auth_len == 0 || !host_out || host_cap == 0 || !port_out) return -1;
+
+    const char *host_start = auth;
+    const char *host_end = NULL;
+    const char *port_str = NULL;
+    size_t port_len = 0;
+
+    if (auth[0] == '[') {
+        const char *rb = memchr(auth + 1, ']', auth_len - 1);
+        if (!rb) return -1;
+        host_start = auth + 1;
+        host_end = rb;
+        if (host_end == host_start) return -1;
+        const char *after = rb + 1;
+        size_t rem = (size_t)((auth + auth_len) - after);
+        if (rem > 0) {
+            if (*after != ':' || rem == 1) return -1;
+            port_str = after + 1;
+            port_len = rem - 1;
+        }
+    } else {
+        const char *colon = memchr(auth, ':', auth_len);
+        if (colon) {
+            if (memchr(colon + 1, ':', (size_t)((auth + auth_len) - (colon + 1)))) return -1;
+            host_end = colon;
+            port_str = colon + 1;
+            port_len = (size_t)((auth + auth_len) - port_str);
+            if (port_len == 0) return -1;
+        } else {
+            host_end = auth + auth_len;
+        }
+        if (host_end == host_start) return -1;
+    }
+
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0 || hlen >= host_cap) return -1;
+    memcpy(host_out, host_start, hlen);
+    host_out[hlen] = '\0';
+
+    if (port_str) {
+        if (port_len >= 8) return -1;
+        char pbuf[8];
+        memcpy(pbuf, port_str, port_len);
+        pbuf[port_len] = '\0';
+        for (size_t i = 0; i < port_len; i++) {
+            if (pbuf[i] < '0' || pbuf[i] > '9') return -1;
+        }
+        errno = 0;
+        char *endp = NULL;
+        unsigned long pv = strtoul(pbuf, &endp, 10);
+        if (errno == ERANGE || !endp || *endp != '\0' || pv == 0 || pv > 65535) return -1;
+        *port_out = (int)pv;
+    } else {
+        *port_out = default_port;
+    }
+    return 0;
+}
+
+static int parse_url_authority(const char *url, int allow_path,
+                               char *host_out, size_t host_cap, int *port_out) {
+    /* Plain-HTTP-only server: reject https:// and any non-http scheme. */
+    if (strncasecmp(url, "http://", 7) != 0) {
+        return -1;
+    }
+    const int default_port = 80;
+    const char *after_scheme = url + 7;
+
+    const char *end = after_scheme;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    if (!allow_path && *end != '\0') return -1;
+    if (memchr(after_scheme, '@', (size_t)(end - after_scheme))) return -1;
+    return parse_authority(after_scheme, (size_t)(end - after_scheme), host_out, host_cap, port_out, default_port);
+}
+
+/* Same-origin CSRF check comparing Origin/Referer against Host (host + effective port).
+ * Note: does not enforce a Host allowlist (no DNS-rebinding defense).
+ * Returns 1 if valid, 0 if rejected. */
 static int validate_origin_headers(const char *req, const char *hdr_end) {
-    const char *p = req;
+    const char *p = strstr(req, "\r\n");
+    if (!p || p > hdr_end) return 0;
+    p += 2;
+
     int has_origin = 0, has_referer = 0, has_host = 0;
     char host_val[256] = {0};
     char origin_val[256] = {0};
@@ -55,92 +229,70 @@ static int validate_origin_headers(const char *req, const char *hdr_end) {
     while (p < hdr_end) {
         const char *eol = strstr(p, "\r\n");
         if (!eol || eol > hdr_end) eol = hdr_end;
+        size_t line_len = (size_t)(eol - p);
 
-        if ((size_t)(eol - p) >= 6 && strncasecmp(p, "Host:", 5) == 0) {
+        if (line_len >= 5 && strncasecmp(p, "Host:", 5) == 0) {
+            if (has_host) return 0;
             has_host = 1;
             const char *v = p + 5;
             while (v < eol && (*v == ' ' || *v == '\t')) v++;
-            size_t len = (size_t)(eol - v);
-            if (len < sizeof(host_val)) {
-                memcpy(host_val, v, len);
-                host_val[len] = '\0';
-            }
-        } else if ((size_t)(eol - p) >= 7 && strncasecmp(p, "Origin:", 7) == 0) {
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t len = (size_t)(vend - v);
+            if (len == 0 || len >= sizeof(host_val)) return 0;
+            memcpy(host_val, v, len);
+            host_val[len] = '\0';
+        } else if (line_len >= 7 && strncasecmp(p, "Origin:", 7) == 0) {
+            if (has_origin) return 0;
             has_origin = 1;
             const char *v = p + 7;
             while (v < eol && (*v == ' ' || *v == '\t')) v++;
-            size_t len = (size_t)(eol - v);
-            if (len < sizeof(origin_val)) {
-                memcpy(origin_val, v, len);
-                origin_val[len] = '\0';
-            }
-        } else if ((size_t)(eol - p) >= 8 && strncasecmp(p, "Referer:", 8) == 0) {
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t len = (size_t)(vend - v);
+            if (len == 0 || len >= sizeof(origin_val)) return 0;
+            memcpy(origin_val, v, len);
+            origin_val[len] = '\0';
+        } else if (line_len >= 8 && strncasecmp(p, "Referer:", 8) == 0) {
+            if (has_referer) return 0;
             has_referer = 1;
             const char *v = p + 8;
             while (v < eol && (*v == ' ' || *v == '\t')) v++;
-            size_t len = (size_t)(eol - v);
-            if (len < sizeof(referer_val)) {
-                memcpy(referer_val, v, len);
-                referer_val[len] = '\0';
-            }
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t len = (size_t)(vend - v);
+            if (len == 0 || len >= sizeof(referer_val)) return 0;
+            memcpy(referer_val, v, len);
+            referer_val[len] = '\0';
         }
         p = (eol < hdr_end) ? (eol + 2) : hdr_end;
     }
 
-    /* No Host header is invalid HTTP/1.1 */
     if (!has_host) return 0;
-
-    /* Require either Origin or Referer header for CSRF protection */
     if (!has_origin && !has_referer) return 0;
 
-    /* Extract host:port from Host header */
-    char *host_colon = strchr(host_val, ':');
     char req_host[256] = {0};
-    if (host_colon) {
-        size_t hlen = (size_t)(host_colon - host_val);
-        if (hlen < sizeof(req_host)) memcpy(req_host, host_val, hlen);
-    } else {
-        strncpy(req_host, host_val, sizeof(req_host) - 1);
+    int req_port = 0;
+    if (parse_authority(host_val, strlen(host_val), req_host, sizeof(req_host), &req_port, 80) != 0) {
+        return 0;
     }
 
-    /* If Origin present, it must match Host (same-origin) */
     if (has_origin) {
-        /* Origin format: http://host:port or https://host:port */
-        const char *origin_host = origin_val;
-        if (strncmp(origin_val, "http://", 7) == 0) origin_host = origin_val + 7;
-        else if (strncmp(origin_val, "https://", 8) == 0) origin_host = origin_val + 8;
-
-        char *origin_colon = strchr(origin_host, ':');
-        char origin_host_only[256] = {0};
-        if (origin_colon) {
-            size_t olen = (size_t)(origin_colon - origin_host);
-            if (olen < sizeof(origin_host_only)) memcpy(origin_host_only, origin_host, olen);
-        } else {
-            strncpy(origin_host_only, origin_host, sizeof(origin_host_only) - 1);
+        char origin_host[256] = {0};
+        int origin_port = 0;
+        if (parse_url_authority(origin_val, 0, origin_host, sizeof(origin_host), &origin_port) != 0) {
+            return 0;
         }
-
-        if (strcmp(origin_host_only, req_host) != 0) return 0;
+        if (strcasecmp(origin_host, req_host) != 0 || origin_port != req_port) return 0;
     }
 
-    /* If Referer present, its host must match Host header */
     if (has_referer) {
-        const char *referer_host = referer_val;
-        if (strncmp(referer_val, "http://", 7) == 0) referer_host = referer_val + 7;
-        else if (strncmp(referer_val, "https://", 8) == 0) referer_host = referer_val + 8;
-
-        const char *path_start = strchr(referer_host, '/');
-        char ref_host_only[256] = {0};
-        if (path_start) {
-            size_t rlen = (size_t)(path_start - referer_host);
-            if (rlen < sizeof(ref_host_only)) memcpy(ref_host_only, referer_host, rlen);
-        } else {
-            strncpy(ref_host_only, referer_host, sizeof(ref_host_only) - 1);
+        char ref_host[256] = {0};
+        int ref_port = 0;
+        if (parse_url_authority(referer_val, 1, ref_host, sizeof(ref_host), &ref_port) != 0) {
+            return 0;
         }
-
-        char *ref_colon = strchr(ref_host_only, ':');
-        if (ref_colon) *ref_colon = '\0';
-
-        if (strcmp(ref_host_only, req_host) != 0) return 0;
+        if (strcasecmp(ref_host, req_host) != 0 || ref_port != req_port) return 0;
     }
 
     return 1;
@@ -257,27 +409,25 @@ static void handle_client(int client_fd) {
     if (!req) return;
 
     ssize_t n = 0;
-    const char *line_end = NULL;
-    while (!line_end && (size_t)n + 1 < BUF_SIZE) {
+    const char *hdr_end = NULL;
+    while (!hdr_end && (size_t)n + 1 < BUF_SIZE) {
         ssize_t more = recv(client_fd, req + n, BUF_SIZE - 1 - (size_t)n, 0);
-        if (more <= 0) break;
+        if (more < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (more == 0) break;
         n += more;
         req[n] = '\0';
-        line_end = strstr(req, "\r\n");
+        hdr_end = strstr(req, "\r\n\r\n");
     }
-    if (n <= 0 || !line_end) {
-        free(req);
-        return;
-    }
-
-    const char *hdr_end = strstr(req, "\r\n\r\n");
-    if (!hdr_end) {
+    if (n <= 0 || !hdr_end) {
         free(req);
         return;
     }
 
     /* Validate Origin/Referer/Host for state-changing POST endpoints */
-    if (req[0] == 'P' && req[1] == 'O' && req[2] == 'S' && req[3] == 'T') {
+    if (strncmp(req, "POST ", 5) == 0) {
         if (!validate_origin_headers(req, hdr_end)) {
             send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Origem invalida\"}");
             free(req);
@@ -287,19 +437,6 @@ static void handle_client(int client_fd) {
 
     if (route_is(req, "POST", "/api/files/upload") || route_is(req, "POST", "/api/files/save")) {
         int is_save = route_is(req, "POST", "/api/files/save");
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        while (!hdr_end && (size_t)n + 1 < BUF_SIZE) {
-            ssize_t more = recv(client_fd, req + n, BUF_SIZE - 1 - (size_t)n, 0);
-            if (more <= 0) break;
-            n += more;
-            req[n] = '\0';
-            hdr_end = strstr(req, "\r\n\r\n");
-        }
-        if (!hdr_end) {
-            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Cabecalho invalido\"}");
-            free(req);
-            return;
-        }
         const char *body_start = hdr_end + 4;
         size_t hdr_bytes = (size_t)(body_start - req);
         size_t body_avail = ((size_t)n > hdr_bytes) ? ((size_t)n - hdr_bytes) : 0;
@@ -317,17 +454,19 @@ static void handle_client(int client_fd) {
         route_is(req, "POST", "/api/files/delete") ||
         route_is(req, "POST", "/api/files/rename") ||
         route_is(req, "POST", "/api/files/copy")) {
-        const char *body_start = strstr(req, "\r\n\r\n");
-        if (body_start) body_start += 4;
-        else body_start = req + strlen(req);
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         if (route_is(req, "POST", "/api/files/mkdir"))
-            file_mgr_handle_mkdir(client_fd, req, body_start);
+            file_mgr_handle_mkdir(client_fd, req, body_buf);
         else if (route_is(req, "POST", "/api/files/delete"))
-            file_mgr_handle_delete(client_fd, req, body_start);
+            file_mgr_handle_delete(client_fd, req, body_buf);
         else if (route_is(req, "POST", "/api/files/rename"))
-            file_mgr_handle_rename(client_fd, req, body_start);
+            file_mgr_handle_rename(client_fd, req, body_buf);
         else
-            file_mgr_handle_copy(client_fd, req, body_start);
+            file_mgr_handle_copy(client_fd, req, body_buf);
         free(req);
         return;
     }
@@ -336,6 +475,39 @@ static void handle_client(int client_fd) {
 
     if (route_is(req, "GET", "/api/status"))          { handle_api_status(client_fd); free(req); return; }
     if (route_is(req, "GET", "/api/library"))         { handle_api_library(client_fd); free(req); return; }
+
+    /* Auto-Sync endpoints */
+    if (route_is(req, "GET",  "/api/autosync/config"))   { autosync_handle_get_config(client_fd); free(req); return; }
+    if (route_is(req, "GET",  "/api/autosync/health"))   { autosync_handle_health(client_fd); free(req); return; }
+    if (route_is(req, "GET",  "/api/autosync/remote"))   { autosync_handle_remote(client_fd); free(req); return; }
+    if (route_is(req, "GET",  "/api/autosync/versions")) { autosync_handle_versions(client_fd, req); free(req); return; }
+    if (route_is(req, "POST", "/api/autosync/config") ||
+        route_is(req, "POST", "/api/autosync/backup") ||
+        route_is(req, "POST", "/api/autosync/restore")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
+        if (route_is(req, "POST", "/api/autosync/config"))
+            autosync_handle_post_config(client_fd, body_buf);
+        else if (route_is(req, "POST", "/api/autosync/backup"))
+            autosync_handle_backup(client_fd, req, body_buf);
+        else
+            autosync_handle_restore(client_fd, req, body_buf);
+        free(req);
+        return;
+    }
+    if (uri_path_is(req, "/api/autosync/config") ||
+        uri_path_is(req, "/api/autosync/health") ||
+        uri_path_is(req, "/api/autosync/remote") ||
+        uri_path_is(req, "/api/autosync/versions") ||
+        uri_path_is(req, "/api/autosync/backup") ||
+        uri_path_is(req, "/api/autosync/restore")) {
+        send_http_json(client_fd, "405 Method Not Allowed", "{\"ok\":false,\"error\":\"Metodo nao permitido para esta rota\"}");
+        free(req);
+        return;
+    }
 
     if (route_is(req, "GET", "/api/pkg/list")) {
         strbuf_t sb;
@@ -359,16 +531,19 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/pkg/install")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char path[256] = {0}, post[16] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "path", path, sizeof(path));
+        extract_form_param(body_buf, "path", path, sizeof(path));
         if (path[0] == '\0') {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Caminho ausente\"}");
             free(req);
             return;
         }
-        extract_form_param(body_start, "post", post, sizeof(post));
+        extract_form_param(body_buf, "post", post, sizeof(post));
         int rc = pkg_mgr_install_async(path, post);
         if (rc == -2) {
             send_http_json(client_fd, "409 Conflict", "{\"ok\":false,\"error\":\"Fila de instalacao cheia (max 16)\"}");
@@ -386,10 +561,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/pkg/post")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char act[16] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "action", act, sizeof(act));
+        extract_form_param(body_buf, "action", act, sizeof(act));
         if (act[0] == '\0' || pkg_mgr_set_post_action(act) != 0) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false}");
             free(req);
@@ -408,10 +586,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/pkg/autodelete")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char en[8] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "enabled", en, sizeof(en));
+        extract_form_param(body_buf, "enabled", en, sizeof(en));
         pkg_mgr_set_auto_delete(en[0] == '1');
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
@@ -436,11 +617,14 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/plugins/toggle")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char name[128] = {0}, en[8] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "name", name, sizeof(name));
-        extract_form_param(body_start, "enabled", en, sizeof(en));
+        extract_form_param(body_buf, "name", name, sizeof(name));
+        extract_form_param(body_buf, "enabled", en, sizeof(en));
         if (name[0] == '\0' || plugins_set_enabled(name, en[0] == '1') != 0) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false}");
             free(req);
@@ -452,10 +636,15 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/saves/autobackup")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char en[8] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "enabled", en, sizeof(en));
+        if (extract_form_param(body_buf, "enabled", en, sizeof(en)) != 0) {
+            extract_query_param(req, "enabled", en, sizeof(en));
+        }
         thermal_set_auto_backup(en[0] == '1');
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
@@ -463,10 +652,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/usb/eject")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char mp[64] = {0}, err[96] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        if (extract_form_param(body_start, "mount", mp, sizeof(mp)) != 0 || sys_eject_usb(mp, err, sizeof(err)) != 0) {
+        if (extract_form_param(body_buf, "mount", mp, sizeof(mp)) != 0 || sys_eject_usb(mp, err, sizeof(err)) != 0) {
             char esc[192], resp[256];
             json_escape(err[0] ? err : "Parametro invalido", esc, sizeof(esc));
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", esc);
@@ -497,11 +689,14 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/app/launch")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char tid[32] = {0};
         int err = 0;
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "title_id", tid, sizeof(tid));
+        extract_form_param(body_buf, "title_id", tid, sizeof(tid));
         if (tid[0] == '\0' || sys_launch_app(tid, &err) != 0) {
             char resp[96];
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"code\":\"0x%08x\"}", (unsigned int)err);
@@ -515,11 +710,14 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/app/kill")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char tid[32] = {0};
         int err = 0;
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "title_id", tid, sizeof(tid));
+        extract_form_param(body_buf, "title_id", tid, sizeof(tid));
         if (tid[0] == '\0' || sys_kill_app(tid, &err) != 0) {
             char resp[96];
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"code\":\"0x%08x\"}", (unsigned int)err);
@@ -550,11 +748,14 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/fan/rules")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char tid[32] = {0}, mode[16] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "title_id", tid, sizeof(tid));
-        extract_form_param(body_start, "mode", mode, sizeof(mode));
+        extract_form_param(body_buf, "title_id", tid, sizeof(tid));
+        extract_form_param(body_buf, "mode", mode, sizeof(mode));
         if (tid[0] == '\0' || thermal_save_rule(tid, mode) != 0) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false}");
             free(req);
@@ -566,11 +767,14 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/app/uninstall")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char tid[32] = {0};
         int err = 0;
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "title_id", tid, sizeof(tid));
+        extract_form_param(body_buf, "title_id", tid, sizeof(tid));
         if (tid[0] == '\0' || pkg_mgr_uninstall(tid, &err) != 0) {
             char resp[128];
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"code\":\"0x%08x\"}", (unsigned int)err);
@@ -590,12 +794,15 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/fan")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char mode[32] = {0}, target[16] = {0}, alert[16] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "mode", mode, sizeof(mode));
-        extract_form_param(body_start, "target", target, sizeof(target));
-        extract_form_param(body_start, "alert", alert, sizeof(alert));
+        extract_form_param(body_buf, "mode", mode, sizeof(mode));
+        extract_form_param(body_buf, "target", target, sizeof(target));
+        extract_form_param(body_buf, "alert", alert, sizeof(alert));
         thermal_set_profile(mode[0] ? mode : NULL, target[0] ? atoi(target) : 0, alert[0] ? atoi(alert) : 0);
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
@@ -603,10 +810,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/payload/run")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char name[128] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "name", name, sizeof(name));
+        extract_form_param(body_buf, "name", name, sizeof(name));
         if (name[0] == '\0' || payloads_launch(name) != 0) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Falha ao injetar no elfldr (9021)\"}");
             free(req);
@@ -618,10 +828,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/autoload/save")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char list[1536] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "list", list, sizeof(list));
+        extract_form_param(body_buf, "list", list, sizeof(list));
         if (autoload_save_list(list) != 0) {
             send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false}");
             free(req);
@@ -642,10 +855,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/power")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char act[32] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "action", act, sizeof(act));
+        extract_form_param(body_buf, "action", act, sizeof(act));
         if (strcmp(act, "buzzer") == 0) {
             orbis_buzzer(2);
             send_http_json(client_fd, "200 OK", "{\"ok\":true}");
@@ -664,8 +880,8 @@ static void handle_client(int client_fd) {
         if (strcmp(act, "exit") == 0) {
             orbis_notify("Orbis Manager encerrado.");
             send_http_json(client_fd, "200 OK", "{\"ok\":true}");
-            pthread_mutex_lock(&g_worker_lock);
             g_running = 0;
+            pthread_mutex_lock(&g_worker_lock);
             int srv = g_server_fd;
             g_server_fd = -1;
             pthread_mutex_unlock(&g_worker_lock);
@@ -682,10 +898,13 @@ static void handle_client(int client_fd) {
     }
 
     if (route_is(req, "POST", "/api/notify")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
         char msg[256] = {0};
-        const char *hdr_end = strstr(req, "\r\n\r\n");
-        const char *body_start = hdr_end ? hdr_end + 4 : "";
-        extract_form_param(body_start, "msg", msg, sizeof(msg));
+        extract_form_param(body_buf, "msg", msg, sizeof(msg));
         if (msg[0] == '\0') {
             snprintf(msg, sizeof(msg), "Orbis Manager ativo (PS4 Slim): %u C", thermal_get_apu_temp());
         }
@@ -705,10 +924,9 @@ static void handle_client(int client_fd) {
     /* Serve embedded assets from registry */
     if (strncmp(req, "GET ", 4) == 0) {
         const char *path_start = req + 4;
-        const char *path_end = strchr(path_start, ' ');
-        if (!path_end) path_end = strchr(path_start, '?');
+        const char *path_end = strpbrk(path_start, " ?\r\n");
         if (!path_end) path_end = path_start + strlen(path_start);
-        size_t path_len = path_end - path_start;
+        size_t path_len = (size_t)(path_end - path_start);
 
         for (int i = 0; g_asset_registry[i].path != NULL; i++) {
             const char *asset_path = g_asset_registry[i].path;
@@ -763,15 +981,16 @@ static void *client_worker_fn(void *arg) {
 
 int http_server_run(void) {
     g_start_time = time(NULL);
+    g_running = 1;
 
-    g_server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_server_fd < 0) {
+    int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv_fd < 0) {
         orbis_notify("Orbis Manager: erro no socket");
         return 1;
     }
 
     int opt = 1;
-    setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -779,19 +998,23 @@ int http_server_run(void) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(ORBIS_HTTP_PORT);
 
-    if (bind(g_server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("[OrbisMgr] bind(7070)");
         orbis_notify("Orbis Manager: porta 7070 ocupada");
-        close(g_server_fd);
+        close(srv_fd);
         return 1;
     }
 
-    if (listen(g_server_fd, BACKLOG) < 0) {
+    if (listen(srv_fd, BACKLOG) < 0) {
         perror("[OrbisMgr] listen(7070)");
         orbis_notify("Orbis Manager: erro no listen()");
-        close(g_server_fd);
+        close(srv_fd);
         return 1;
     }
+
+    pthread_mutex_lock(&g_worker_lock);
+    g_server_fd = srv_fd;
+    pthread_mutex_unlock(&g_worker_lock);
     printf("[OrbisMgr] listening on :%d\n", ORBIS_HTTP_PORT); fflush(stdout);
 
     char ip[32];
@@ -806,12 +1029,22 @@ int http_server_run(void) {
     autoload_start_on_boot();
 
     while (g_running) {
-        int client_fd = accept(g_server_fd, NULL, NULL);
-        if (client_fd < 0) continue;
+        pthread_mutex_lock(&g_worker_lock);
+        int listen_fd = g_server_fd;
+        pthread_mutex_unlock(&g_worker_lock);
+        if (listen_fd < 0) break;
+
+        int client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (!g_running) break;
+            continue;
+        }
 
         pthread_mutex_lock(&g_worker_lock);
         if (g_active_workers >= MAX_WORKERS) {
             pthread_mutex_unlock(&g_worker_lock);
+            struct timeval stv = { .tv_sec = 2, .tv_usec = 0 };
+            setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
             send_http_json(client_fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"Servidor ocupado\"}");
             close(client_fd);
             continue;

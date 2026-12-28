@@ -490,7 +490,11 @@ export default function App() {
 
   const handleAutoBackupToggle = async () => {
     const next = status?.auto_backup_saves ? 0 : 1;
-    await fetch(`/api/saves/autobackup?enabled=${next}`, { method: 'POST' });
+    await fetch('/api/saves/autobackup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `enabled=${next}`,
+    });
     showToast(next ? 'Backup automático ao fechar jogo: ON' : 'Backup automático: OFF');
     fetchStatus();
   };
@@ -726,6 +730,8 @@ export default function App() {
                   onTabChange={setTab}
                   onLoadFiles={loadFiles}
                   onAutoBackupToggle={handleAutoBackupToggle}
+                  showToast={showToast}
+                  onRefresh={fetchCoreLibrary}
                 />
               )}
 

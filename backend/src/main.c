@@ -1,3 +1,4 @@
+#include "autosync.h"
 #include "http_server.h"
 #include "log.h"
 #include "orbis_common.h"
@@ -291,14 +292,13 @@ void send_http_bytes(int fd, const char *status, const char *ctype, const char *
         "%s\r\n",
         status, ctype, len, extra_hdrs ? extra_hdrs : ""
     );
-    if (hlen > 0) {
-        size_t hsent = 0;
-        size_t htot = (size_t)hlen;
-        while (hsent < htot) {
-            ssize_t n = send(fd, hdr + hsent, htot - hsent, 0);
-            if (n <= 0) return;
-            hsent += (size_t)n;
-        }
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) return;
+    size_t hsent = 0;
+    size_t htot = (size_t)hlen;
+    while (hsent < htot) {
+        ssize_t n = send(fd, hdr + hsent, htot - hsent, 0);
+        if (n <= 0) return;
+        hsent += (size_t)n;
     }
 
     const char *ptr = (const char *)body;
@@ -317,10 +317,12 @@ void send_http_json(int fd, const char *status, const char *json) {
 int main(void) {
     printf("[OrbisMgr] main() start\n"); fflush(stdout);
     signal(SIGPIPE, SIG_IGN);
+    autosync_init();
     thermal_init();
-    printf("[OrbisMgr] thermal_init() done, starting http_server_run()\n"); fflush(stdout);
+    printf("[OrbisMgr] autosync_init() and thermal_init() done, starting http_server_run()\n"); fflush(stdout);
     int rc = http_server_run();
     printf("[OrbisMgr] http_server_run() exited rc=%d\n", rc); fflush(stdout);
+    autosync_stop();
     thermal_stop();
     return rc;
 }
