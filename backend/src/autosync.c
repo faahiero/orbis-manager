@@ -10,25 +10,25 @@
 #include "../autosync/sfo.h"
 #include "../autosync/sha256.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-
-#ifndef HOST_SIM
-#include <dlfcn.h>
-#endif
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
@@ -43,6 +43,8 @@
 #define AS_COPY_DEPTH_MAX      16
 #define AS_SPACE_MARGIN_BYTES  (4ULL * 1024ULL * 1024ULL)
 #define AS_JSON_MAX_DEPTH      64
+#define AS_HELPER_DEFAULT_PORT 7079
+#define AS_HELPER_MAX_DIRS     64
 
 /* Lock order: always acquire g_io_lock strictly OUTSIDE g_as_lock. */
 static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -973,18 +975,215 @@ static int resolve_target_account_id(const char *user_hex, const char *target_di
     return -1;
 }
 
+/* ---------- Loopback save-mount helper client (orbis_save_helper.prx) ---------- */
+
+static int as_helper_port(void) {
+#ifdef HOST_SIM
+    const char *env = getenv("AUTOSYNC_HELPER_PORT");
+    if (env && env[0] != '\0') {
+        int p = 0;
+        if (parse_strict_int(env, 1, 65535, &p)) return p;
+    }
+#endif
+    return AS_HELPER_DEFAULT_PORT;
+}
+
+static int is_valid_save_dir_name(const char *s) {
+    if (!s || s[0] == '\0') return 0;
+    size_t len = strlen(s);
+    if (len > 31) return 0;
+    if (strstr(s, "..") != NULL) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_valid_mp_name(const char *s) {
+    if (!s || s[0] == '\0') return 0;
+    size_t len = strlen(s);
+    if (len > 15) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_safe_helper_fs_path(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    size_t len = strlen(p);
+    if (len < 2 || len >= AS_PATH_MAX) return 0;
+    if (strstr(p, "..") != NULL || strchr(p, '\\') != NULL) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c <= 0x20 || c == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static int helper_exchange(const char *cmd, int timeout_sec, char *resp, size_t resp_cap) {
+    if (!cmd || !resp || resp_cap < 2) return -1;
+    resp[0] = '\0';
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct timeval tv = { .tv_sec = timeout_sec > 0 ? timeout_sec : 2, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)as_helper_port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    size_t clen = strlen(cmd);
+    size_t sent = 0;
+    while (sent < clen) {
+        ssize_t w = send(fd, cmd + sent, clen - sent, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (w == 0) {
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)w;
+    }
+
+    size_t pos = 0;
+    while (pos + 1 < resp_cap) {
+        ssize_t r = recv(fd, resp + pos, resp_cap - 1 - pos, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (pos == 0) {
+                close(fd);
+                return -1;
+            }
+            break;
+        }
+        if (r == 0) break;
+        pos += (size_t)r;
+    }
+    resp[pos] = '\0';
+    close(fd);
+    return (pos > 0) ? (int)pos : -1;
+}
+
+static int helper_ping(char *proc_out, size_t proc_cap) {
+    if (proc_out && proc_cap > 0) proc_out[0] = '\0';
+    char resp[256];
+    if (helper_exchange("PING\n", 1, resp, sizeof(resp)) <= 0) return 0;
+    if (strncmp(resp, "OK PONG", 7) != 0) return 0;
+    if (proc_out && proc_cap > 0) {
+        const char *p = strstr(resp, "proc=");
+        if (p) {
+            p += 5;
+            size_t i = 0;
+            while (p[i] && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' && i + 1 < proc_cap) {
+                proc_out[i] = p[i];
+                i++;
+            }
+            proc_out[i] = '\0';
+        }
+    }
+    return 1;
+}
+
+static int helper_search_dirs(const char *user, const char *title_id,
+                              char out_dirs[][32], int max_dirs, int *out_count) {
+    *out_count = 0;
+    if (!is_valid_user_id(user) || !is_valid_save_title_id(title_id) || max_dirs <= 0) return -1;
+    char cmd[96], resp[4096];
+    snprintf(cmd, sizeof(cmd), "SEARCH %s %s\n", user, title_id);
+    if (helper_exchange(cmd, 5, resp, sizeof(resp)) <= 0) return -1;
+    if (strncmp(resp, "OK ", 3) != 0) return -1;
+
+    char *saveptr = NULL;
+    char *line = strtok_r(resp, "\r\n", &saveptr);
+    if (!line) return -1;
+    int count = 0;
+    while ((line = strtok_r(NULL, "\r\n", &saveptr)) != NULL) {
+        if (strcmp(line, "END") == 0) break;
+        if (is_valid_save_dir_name(line) && count < max_dirs) {
+            snprintf(out_dirs[count], 32, "%s", line);
+            count++;
+        }
+    }
+    *out_count = count;
+    return 0;
+}
+
+static int helper_mount(const char *user, const char *title_id, const char *dir_name,
+                        const char *mode, unsigned long long blocks,
+                        char *out_mp, size_t mp_cap,
+                        char *out_path, size_t path_cap) {
+    out_mp[0] = '\0';
+    out_path[0] = '\0';
+    if (!is_valid_user_id(user) || !is_valid_save_title_id(title_id) ||
+        !is_valid_save_dir_name(dir_name) || !mode) {
+        return -1;
+    }
+    char cmd[160], resp[1024];
+    snprintf(cmd, sizeof(cmd), "MOUNT %s %s %s %s %llu\n",
+             user, title_id, dir_name, mode, blocks);
+    if (helper_exchange(cmd, 10, resp, sizeof(resp)) <= 0) return -1;
+    if (strncmp(resp, "OK ", 3) != 0) {
+        orbis_log_add("AUTOSYNC", "Helper MOUNT %s/%s/%s (%s) falhou: %s",
+                      user, title_id, dir_name, mode, resp);
+        return -1;
+    }
+
+    char mp[32] = "", fpath[AS_PATH_MAX] = "";
+    if (sscanf(resp, "OK %31s %1023s", mp, fpath) != 2 ||
+        !is_valid_mp_name(mp) || !is_safe_helper_fs_path(fpath)) {
+        return -1;
+    }
+    snprintf(out_mp, mp_cap, "%s", mp);
+    snprintf(out_path, path_cap, "%s", fpath);
+    return 0;
+}
+
+static void helper_umount(const char *mp) {
+    if (!mp || !is_valid_mp_name(mp)) return;
+    char cmd[64], resp[256];
+    snprintf(cmd, sizeof(cmd), "UMOUNT %s\n", mp);
+    if (helper_exchange(cmd, 5, resp, sizeof(resp)) <= 0 || strncmp(resp, "OK", 2) != 0) {
+        orbis_log_add("AUTOSYNC", "Aviso: Helper UMOUNT %s retornou falha", mp);
+    }
+}
+
 /* ---------- Core backup logic ---------- */
 
 static int do_backup_save(const char *user, const char *title_id,
+                          const char *requested_dir,
                           char *out_sha256, size_t sha_len,
                           unsigned long long *out_bytes,
                           bool *out_decrypted,
                           int *out_http_status,
+                          char *out_dir_name, size_t dir_name_len,
                           char *out_err, size_t err_len) {
     *out_bytes = 0;
     *out_decrypted = false;
     *out_http_status = 0;
     out_sha256[0] = '\0';
+    if (out_dir_name && dir_name_len > 0) snprintf(out_dir_name, dir_name_len, "%s", title_id);
     out_err[0] = '\0';
 
     AutoSyncConfig cfg;
@@ -1018,7 +1217,58 @@ static int do_backup_save(const char *user, const char *title_id,
     close(tmp_fd);
 
     int rc = -1;
-    if (autosync_tar_pack_dir(save_dir, tar_path) != 0) {
+    bool used_helper = false;
+    char helper_mp[32] = "";
+    char helper_path[AS_PATH_MAX] = "";
+    char chosen_dir[32] = "";
+    snprintf(chosen_dir, sizeof(chosen_dir), "%s", title_id);
+
+    /* Prefer decrypted mount via local save-mount helper when active. */
+    if (helper_ping(NULL, 0)) {
+        char req_d[32] = "";
+        if (requested_dir && requested_dir[0] != '\0' && is_valid_save_dir_name(requested_dir)) {
+            snprintf(req_d, sizeof(req_d), "%s", requested_dir);
+        } else {
+            char dirs[AS_HELPER_MAX_DIRS][32];
+            int dcount = 0;
+            if (helper_search_dirs(user, title_id, dirs, AS_HELPER_MAX_DIRS, &dcount) == 0) {
+                if (dcount == 1) {
+                    snprintf(req_d, sizeof(req_d), "%s", dirs[0]);
+                } else if (dcount > 1) {
+                    orbis_log_add("AUTOSYNC",
+                                  "Multiplos slots (%d) em %s/%s; usando fallback Raw PFS (informe dir_name para slot especifico)",
+                                  dcount, user, title_id);
+                }
+            }
+        }
+        if (req_d[0] != '\0') {
+            if (helper_mount(user, title_id, req_d, "ro", 0,
+                             helper_mp, sizeof(helper_mp),
+                             helper_path, sizeof(helper_path)) == 0) {
+                struct stat m_st;
+                if (lstat(helper_path, &m_st) == 0 && S_ISDIR(m_st.st_mode)) {
+                    used_helper = true;
+                    snprintf(chosen_dir, sizeof(chosen_dir), "%s", req_d);
+                } else {
+                    helper_umount(helper_mp);
+                    helper_mp[0] = '\0';
+                }
+            }
+        }
+    }
+
+    const char *pack_src = used_helper ? helper_path : save_dir;
+    bool decrypted = false;
+    char game_name[128], app_ver[16];
+    read_sfo_metadata(pack_src, title_id, &decrypted, game_name, sizeof(game_name), app_ver, sizeof(app_ver));
+
+    int pack_rc = autosync_tar_pack_dir(pack_src, tar_path);
+    if (used_helper && helper_mp[0] != '\0') {
+        /* Always unmount before network upload so the save is never left locked. */
+        helper_umount(helper_mp);
+        helper_mp[0] = '\0';
+    }
+    if (pack_rc != 0) {
         snprintf(out_err, err_len, "Falha ao empacotar diretorio de save");
         goto cleanup;
     }
@@ -1037,29 +1287,27 @@ static int do_backup_save(const char *user, const char *title_id,
     }
     snprintf(out_sha256, sha_len, "%s", sha_hex);
 
-    bool decrypted = false;
-    char game_name[128], app_ver[16];
-    read_sfo_metadata(save_dir, title_id, &decrypted, game_name, sizeof(game_name), app_ver, sizeof(app_ver));
     *out_decrypted = decrypted;
+    if (out_dir_name && dir_name_len > 0) snprintf(out_dir_name, dir_name_len, "%s", chosen_dir);
 
     int status = autosync_http_upload_file_v2(
         &cfg, title_id, game_name,
         app_ver[0] ? app_ver : NULL,
-        title_id,
+        chosen_dir,
         tar_path, decrypted, sha_hex);
     *out_http_status = status;
 
     if (status == 201) {
         set_sync_status(1, "stored", NULL);
-        orbis_log_add("AUTOSYNC", "Backup enviado: %s (%s) %llu B %s",
-                      title_id, user, *out_bytes, decrypted ? "dec" : "raw");
+        orbis_log_add("AUTOSYNC", "Backup enviado: %s (%s/%s) %llu B %s",
+                      title_id, user, chosen_dir, *out_bytes, decrypted ? "dec" : "raw");
         char msg[128];
         snprintf(msg, sizeof(msg), "Auto-Sync: backup enviado (%s)", game_name[0] ? game_name : title_id);
         orbis_notify(msg);
         rc = 0;
     } else if (status == 200) {
         set_sync_status(1, "unchanged", NULL);
-        orbis_log_add("AUTOSYNC", "Save sem alteracoes (dedup): %s (%s)", title_id, user);
+        orbis_log_add("AUTOSYNC", "Save sem alteracoes (dedup): %s (%s/%s)", title_id, user, chosen_dir);
         char msg[128];
         snprintf(msg, sizeof(msg), "Auto-Sync: save sem alteracoes (%s)", game_name[0] ? game_name : title_id);
         orbis_notify(msg);
@@ -1215,15 +1463,22 @@ void autosync_handle_health(int client_fd) {
     int status = autosync_http_health(&cfg, raw, sizeof(raw));
     bool reachable = (status == 200);
 
-    char esc_ip[128], resp[512];
+    char helper_proc[64] = "";
+    bool helper_online = helper_ping(helper_proc, sizeof(helper_proc)) ? true : false;
+
+    char esc_ip[128], esc_proc[128], resp[640];
     json_escape(cfg.server_ip, esc_ip, sizeof(esc_ip));
+    json_escape(helper_proc, esc_proc, sizeof(esc_proc));
     snprintf(
         resp, sizeof(resp),
-        "{\"ok\":true,\"reachable\":%s,\"http_status\":%d,\"server_ip\":\"%s\",\"server_port\":%d}",
+        "{\"ok\":true,\"reachable\":%s,\"http_status\":%d,\"server_ip\":\"%s\","
+        "\"server_port\":%d,\"helper_online\":%s,\"helper_proc\":\"%s\"}",
         reachable ? "true" : "false",
         status,
         esc_ip,
-        cfg.server_port);
+        cfg.server_port,
+        helper_online ? "true" : "false",
+        esc_proc);
     send_http_json(client_fd, "200 OK", resp);
 }
 
@@ -1312,9 +1567,10 @@ void autosync_handle_versions(int client_fd, const char *req) {
 }
 
 void autosync_handle_backup(int client_fd, const char *req, const char *body) {
-    char user[32] = "", tid[32] = "", force_s[8] = "";
+    char user[32] = "", tid[32] = "", dir_name[48] = "", force_s[8] = "";
     get_param_either(req, body, "user", user, sizeof(user));
     get_param_either(req, body, "title_id", tid, sizeof(tid));
+    get_param_either(req, body, "dir_name", dir_name, sizeof(dir_name));
     get_param_either(req, body, "force", force_s, sizeof(force_s));
 
     if (!is_valid_user_id(user)) {
@@ -1323,6 +1579,10 @@ void autosync_handle_backup(int client_fd, const char *req, const char *body) {
     }
     if (!is_valid_save_title_id(tid)) {
         send_error_json(client_fd, "400 Bad Request", 0, "title_id invalido");
+        return;
+    }
+    if (dir_name[0] != '\0' && !is_valid_save_dir_name(dir_name)) {
+        send_error_json(client_fd, "400 Bad Request", 0, "dir_name invalido");
         return;
     }
 
@@ -1337,12 +1597,13 @@ void autosync_handle_backup(int client_fd, const char *req, const char *body) {
         return;
     }
 
-    char sha_hex[65] = "", err[192] = "";
+    char sha_hex[65] = "", err[192] = "", used_dir[32] = "";
     unsigned long long bytes = 0;
     bool decrypted = false;
     int http_status = 0;
-    int rc = do_backup_save(user, tid, sha_hex, sizeof(sha_hex), &bytes, &decrypted,
-                            &http_status, err, sizeof(err));
+    int rc = do_backup_save(user, tid, dir_name[0] ? dir_name : NULL,
+                            sha_hex, sizeof(sha_hex), &bytes, &decrypted,
+                            &http_status, used_dir, sizeof(used_dir), err, sizeof(err));
     pthread_mutex_unlock(&g_io_lock);
     if (rc != 0) {
         const char *st = (http_status > 0) ? map_remote_http_status(http_status) : "500 Internal Server Error";
@@ -1354,23 +1615,25 @@ void autosync_handle_backup(int client_fd, const char *req, const char *body) {
     }
 
     const char *res_status = (http_status == 200) ? "unchanged" : "stored";
-    char esc_tid[32], esc_user[32], resp[512];
+    char esc_tid[32], esc_user[32], esc_dir[64], resp[576];
     json_escape(tid, esc_tid, sizeof(esc_tid));
     json_escape(user, esc_user, sizeof(esc_user));
+    json_escape(used_dir[0] ? used_dir : tid, esc_dir, sizeof(esc_dir));
     snprintf(
         resp, sizeof(resp),
         "{\"ok\":true,\"status\":\"%s\",\"http_status\":%d,\"title_id\":\"%s\",\"user\":\"%s\","
-        "\"sha256\":\"%s\",\"bytes\":%llu,\"decrypted\":%s}",
-        res_status, http_status, esc_tid, esc_user, sha_hex, bytes, decrypted ? "true" : "false");
+        "\"dir_name\":\"%s\",\"sha256\":\"%s\",\"bytes\":%llu,\"decrypted\":%s}",
+        res_status, http_status, esc_tid, esc_user, esc_dir, sha_hex, bytes, decrypted ? "true" : "false");
     send_http_json(client_fd, "200 OK", resp);
 }
 
 void autosync_handle_restore(int client_fd, const char *req, const char *body) {
-    char user[32] = "", tid[32] = "", ver[160] = "";
+    char user[32] = "", tid[32] = "", ver[160] = "", dir_name[48] = "";
     char auto_resign_s[8] = "1", resign_aid_in[32] = "", force_s[8] = "0";
     get_param_either(req, body, "user", user, sizeof(user));
     get_param_either(req, body, "title_id", tid, sizeof(tid));
     get_param_either(req, body, "version", ver, sizeof(ver));
+    get_param_either(req, body, "dir_name", dir_name, sizeof(dir_name));
     if (get_param_either(req, body, "auto_resign", auto_resign_s, sizeof(auto_resign_s)) != 0) {
         snprintf(auto_resign_s, sizeof(auto_resign_s), "1");
     }
@@ -1387,6 +1650,10 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     }
     if (!is_valid_version_id(ver)) {
         send_error_json(client_fd, "400 Bad Request", 0, "version invalido");
+        return;
+    }
+    if (dir_name[0] != '\0' && !is_valid_save_dir_name(dir_name)) {
+        send_error_json(client_fd, "400 Bad Request", 0, "dir_name invalido");
         return;
     }
 
@@ -1474,8 +1741,10 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     }
 
     bool resigned = false;
+    bool is_decrypted = false;
     char stage_sfo[AS_PATH_MAX + 128];
     if (find_sfo_in_dir(stage_dir, stage_sfo, sizeof(stage_sfo)) == 0) {
+        is_decrypted = true;
         if (has_explicit_aid || auto_resign) {
             uint8_t *sfo_buf = NULL;
             size_t sfo_sz = 0;
@@ -1538,9 +1807,44 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     }
 
     /* Preserve existing local non-empty sce_sys/keystone if stage lacks a valid non-empty one. */
-    if (target_exists) {
+    const char *restore_mode = "raw";
+    char effective_dir_name[32] = "";
+    snprintf(effective_dir_name, sizeof(effective_dir_name), "%s", dir_name[0] ? dir_name : tid);
+
+    /* If archive is decrypted and the local save-mount helper is online, restore through it. */
+    char helper_mp[32] = "";
+    char helper_mount_path[AS_PATH_MAX] = "";
+    bool used_helper_restore = false;
+    if (is_decrypted && helper_ping(NULL, 0)) {
+        unsigned long long est_bytes = 0;
+        (void)dir_total_bytes(stage_dir, 0, &est_bytes);
+        unsigned long long blocks = (est_bytes + 32767ULL) / 32768ULL + 16ULL;
+        if (blocks < 96ULL) blocks = 96ULL;
+        if (blocks > 32768ULL) blocks = 32768ULL;
+
+        if (helper_mount(user, tid, effective_dir_name, "create", blocks,
+                         helper_mp, sizeof(helper_mp),
+                         helper_mount_path, sizeof(helper_mount_path)) == 0) {
+            used_helper_restore = true;
+            restore_mode = "decrypted";
+        } else {
+            orbis_log_add("AUTOSYNC", "Helper MOUNT falhou no restore %s/%s/%s; abortando restore descriptografado",
+                          user, tid, effective_dir_name);
+            rm_rf_all(work_dir);
+            set_sync_status(0, "error", "Helper de saves falhou ao montar destino");
+            send_error_json(client_fd, "500 Internal Server Error", 0,
+                            "Helper de saves falhou ao montar destino para restauracao descriptografada.");
+            goto done;
+        }
+    }
+
+    const char *commit_target = used_helper_restore ? helper_mount_path : target_dir;
+    struct stat commit_st;
+    int commit_exists = (lstat(commit_target, &commit_st) == 0 && S_ISDIR(commit_st.st_mode));
+
+    if (commit_exists) {
         char local_ks[AS_PATH_MAX + 64], stage_ks[AS_PATH_MAX + 128];
-        snprintf(local_ks, sizeof(local_ks), "%s/sce_sys/keystone", target_dir);
+        snprintf(local_ks, sizeof(local_ks), "%s/sce_sys/keystone", commit_target);
         snprintf(stage_ks, sizeof(stage_ks), "%s/sce_sys/keystone", stage_dir);
         struct stat lks_st, sks_st;
         int lks_ok = (lstat(local_ks, &lks_st) == 0 && S_ISREG(lks_st.st_mode) && lks_st.st_size > 0);
@@ -1550,6 +1854,7 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
             char stage_sys[AS_PATH_MAX + 128];
             snprintf(stage_sys, sizeof(stage_sys), "%s/sce_sys", stage_dir);
             if (mkdir_p(stage_sys, 0755) != 0) {
+                if (used_helper_restore) helper_umount(helper_mp);
                 rm_rf_all(work_dir);
                 set_sync_status(0, "error", "Falha ao preservar keystone local");
                 send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
@@ -1559,12 +1864,46 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
                 rm_rf_all(stage_ks);
             }
             if (copy_file_checked(local_ks, stage_ks, 0644) != 0) {
+                if (used_helper_restore) helper_umount(helper_mp);
                 rm_rf_all(work_dir);
                 set_sync_status(0, "error", "Falha ao preservar keystone local");
                 send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
                 goto done;
             }
         }
+    }
+
+    if (used_helper_restore) {
+        /* Copy decrypted payload into mounted save point and preserve sce_sys/keystone. */
+        if (copy_dir_checked(stage_dir, helper_mount_path, 0) != 0) {
+            helper_umount(helper_mp);
+            rm_rf_all(work_dir);
+            set_sync_status(0, "error", "Falha ao gravar arquivos no save montado");
+            send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar arquivos no save montado");
+            goto done;
+        }
+        (void)fsync_dir_path(helper_mount_path);
+        helper_umount(helper_mp);
+        rm_rf_all(work_dir);
+
+        set_sync_status(1, "restored", NULL);
+        orbis_log_add("AUTOSYNC", "Restore descriptografado OK: %s (%s/%s) resigned=%s",
+                      tid, user, effective_dir_name, resigned ? "true" : "false");
+        char hmsg[128];
+        snprintf(hmsg, sizeof(hmsg), "Auto-Sync: save restaurado (%s)", tid);
+        orbis_notify(hmsg);
+
+        char esc_tid[32], esc_user[32], esc_dir[64], resp[576];
+        json_escape(tid, esc_tid, sizeof(esc_tid));
+        json_escape(user, esc_user, sizeof(esc_user));
+        json_escape(effective_dir_name, esc_dir, sizeof(esc_dir));
+        snprintf(
+            resp, sizeof(resp),
+            "{\"ok\":true,\"title_id\":\"%s\",\"user\":\"%s\",\"dir_name\":\"%s\","
+            "\"mode\":\"%s\",\"sha256\":\"%s\",\"resigned\":%s}",
+            esc_tid, esc_user, esc_dir, restore_mode, sha_hex, resigned ? "true" : "false");
+        send_http_json(client_fd, "200 OK", resp);
+        goto done;
     }
 
     /* Commit stage_dir -> target_dir with free-space check, backup & rollback. */
@@ -1724,12 +2063,13 @@ int autosync_backup_title_all_users(const char *title_id) {
         struct stat st;
         if (lstat(save_dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) continue;
 
-        char sha_hex[65], err[192];
+        char sha_hex[65], err[192], used_dir[32];
         unsigned long long bytes = 0;
         bool decrypted = false;
         int http_status = 0;
-        if (do_backup_save(ent->d_name, title_id, sha_hex, sizeof(sha_hex),
-                           &bytes, &decrypted, &http_status, err, sizeof(err)) == 0) {
+        if (do_backup_save(ent->d_name, title_id, NULL, sha_hex, sizeof(sha_hex),
+                           &bytes, &decrypted, &http_status, used_dir, sizeof(used_dir),
+                           err, sizeof(err)) == 0) {
             uploaded++;
         } else if (err[0] != '\0') {
             orbis_log_add("AUTOSYNC", "Auto-backup falhou %s (%s): %s",

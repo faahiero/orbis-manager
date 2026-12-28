@@ -105,6 +105,7 @@ export function SavesTab({
   const [healthTesting, setHealthTesting] = useState(false);
   const [healthState, setHealthState] = useState('untested'); // 'untested' | 'online' | 'offline'
   const [healthDetail, setHealthDetail] = useState('');
+  const [helperOnline, setHelperOnline] = useState(null); // null | true | false
 
   const [serverIp, setServerIp] = useState('');
   const [serverPort, setServerPort] = useState('8095');
@@ -271,6 +272,9 @@ export function SavesTab({
       const r = await fetch('/api/autosync/health', { cache: 'no-store' });
       const d = await parseJsonSafe(r);
       if (reqId !== healthReqRef.current) return;
+      if (typeof d.helper_online === 'boolean') {
+        setHelperOnline(d.helper_online);
+      }
       if (r.ok && d.ok && d.reachable) {
         setHealthState('online');
         const target = d.server_ip ? `${d.server_ip}:${d.server_port || serverPort}` : '';
@@ -624,6 +628,16 @@ export function SavesTab({
               <span className="om-as-dot" style={{ background: healthDotColor }} />
               {healthPillLabel}
             </span>
+            {helperOnline === true && (
+              <span className="om-pill ok" title="Helper de saves ativo em 127.0.0.1:7079 (backup/restore descriptografado)">
+                Save Helper Ativo
+              </span>
+            )}
+            {helperOnline === false && (
+              <span className="om-pill warn" title="Helper de saves inativo — backups locais serão feitos em Raw PFS">
+                Modo Raw PFS
+              </span>
+            )}
             {enabled && (
               <span className="om-pill blue">Auto-Sync Ativo</span>
             )}
