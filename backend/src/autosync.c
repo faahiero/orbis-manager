@@ -907,28 +907,16 @@ static void read_sfo_metadata(const char *save_dir, const char *title_id,
 #ifndef HOST_SIM
 #define SCE_USER_SERVICE_ERR_ALREADY_INITED ((int32_t)0x80960003)
 
-static pthread_mutex_t g_us_lock = PTHREAD_MUTEX_INITIALIZER;
-static int             g_us_loaded = 0;
-static int             g_us_inited = 0;
-static int (*g_p_us_init)(const void *) = NULL;
-static int (*g_p_us_get_aid)(uint32_t, uint64_t *) = NULL;
+extern int32_t sceUserServiceInitialize(const void *initParams);
+extern int32_t sceUserServiceGetNpAccountId(uint32_t userId, uint64_t *accountId);
 
-static int ensure_user_service_ready(int (**out_get_aid)(uint32_t, uint64_t *)) {
+static pthread_mutex_t g_us_lock = PTHREAD_MUTEX_INITIALIZER;
+static int             g_us_inited = 0;
+
+static int ensure_user_service_ready(void) {
     pthread_mutex_lock(&g_us_lock);
-    if (!g_us_loaded) {
-        g_us_loaded = 1;
-        void *h = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_LAZY);
-        if (h) {
-            g_p_us_init = (int (*)(const void *))dlsym(h, "sceUserServiceInitialize");
-            g_p_us_get_aid = (int (*)(uint32_t, uint64_t *))dlsym(h, "sceUserServiceGetNpAccountId");
-        }
-    }
-    if (!g_p_us_get_aid) {
-        pthread_mutex_unlock(&g_us_lock);
-        return -1;
-    }
-    if (!g_us_inited && g_p_us_init) {
-        int32_t rc = (int32_t)g_p_us_init(NULL);
+    if (!g_us_inited) {
+        int32_t rc = sceUserServiceInitialize(NULL);
         if (rc == 0 || rc == SCE_USER_SERVICE_ERR_ALREADY_INITED) {
             g_us_inited = 1;
         } else {
@@ -936,7 +924,6 @@ static int ensure_user_service_ready(int (**out_get_aid)(uint32_t, uint64_t *)) 
             return -1;
         }
     }
-    *out_get_aid = g_p_us_get_aid;
     pthread_mutex_unlock(&g_us_lock);
     return 0;
 }
@@ -960,15 +947,15 @@ static int resolve_target_account_id(const char *user_hex, const char *target_di
     }
 
 #ifndef HOST_SIM
-    /* 2. On real PS4, query cached libSceUserService.sprx -> sceUserServiceGetNpAccountId. */
+    /* 2. On real PS4, query linked libSceUserService (-lSceUserService).
+     *    NOTE: dlopen() of libSceUserService.sprx crashes inside elfldr payloads. */
     char *end = NULL;
     errno = 0;
     unsigned long uid = strtoul(user_hex, &end, 16);
-    int (*get_aid)(uint32_t, uint64_t *) = NULL;
     if (errno == 0 && end && *end == '\0' && uid <= 0xFFFFFFFFul &&
-        ensure_user_service_ready(&get_aid) == 0) {
+        ensure_user_service_ready() == 0) {
         uint64_t aid = 0;
-        if (get_aid((uint32_t)uid, &aid) == 0 && aid != 0 && aid != ~0ULL) {
+        if (sceUserServiceGetNpAccountId((uint32_t)uid, &aid) == 0 && aid != 0 && aid != ~0ULL) {
             uint8_t aid_le[8];
             for (int i = 0; i < 8; i++) {
                 aid_le[i] = (uint8_t)((aid >> (i * 8)) & 0xFFu);

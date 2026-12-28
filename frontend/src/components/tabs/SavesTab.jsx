@@ -153,6 +153,12 @@ export function SavesTab({
   const localUsers = useMemo(() => {
     const seen = new Set();
     const out = [];
+    for (const u of lib?.users || []) {
+      const uid = String(u?.user || '').trim();
+      if (!uid || seen.has(uid)) continue;
+      seen.add(uid);
+      out.push({ user: uid, user_name: u.user_name || uid });
+    }
     for (const s of lib?.saves || []) {
       const uid = String(s.user || '').trim();
       if (!uid || seen.has(uid)) continue;
@@ -160,7 +166,7 @@ export function SavesTab({
       out.push({ user: uid, user_name: s.user_name || uid });
     }
     return out;
-  }, [lib?.saves]);
+  }, [lib?.users, lib?.saves]);
 
   // Keep target user selector initialized sensibly
   useEffect(() => {
@@ -1130,6 +1136,16 @@ export function SavesTab({
                     {effectiveTargetVersion.dir_name && (
                       <span>Dir: <strong className="mono">{effectiveTargetVersion.dir_name}</strong></span>
                     )}
+                  </div>
+                )}
+
+                {effectiveTargetVersion && effectiveTargetVersion.decrypted === false && (
+                  <div className="om-as-banner warn" role="note" style={{ marginTop: 10 }}>
+                    <span>
+                      Este backup está em formato <strong>Raw PFS</strong> (criptografado) e só funciona no
+                      mesmo usuário/console de origem. Para restaurar em outro usuário ou outro console com{' '}
+                      <strong>Auto-Resign</strong>, é necessário um backup descriptografado (save mount ativo).
+                    </span>
                   </div>
                 )}
 

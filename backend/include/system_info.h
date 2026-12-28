@@ -9,6 +9,7 @@ void sys_append_disks_json(strbuf_t *sb);
 void sys_append_processes_json(strbuf_t *sb, char *active_title, size_t title_len, int *proc_count, double *used_mem_mb);
 void sys_append_apps_json(strbuf_t *sb);
 void sys_append_media_json(strbuf_t *sb);
+void sys_append_users_json(strbuf_t *sb);
 void sys_append_saves_json(strbuf_t *sb);
 int  sys_launch_app(const char *title_id, int *err_code);
 int  sys_kill_app(const char *title_id, int *err_code);

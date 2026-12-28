@@ -406,7 +406,69 @@ void sys_append_media_json(strbuf_t *sb) {
 #ifndef HOST_SIM
 static void resolve_user_name(const char *hex_id, char *out, size_t out_len);
 static void resolve_title_name(const char *user_hex, const char *title_id, char *out, size_t out_len);
+
+static int is_valid_home_user_id(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    size_t len = strlen(name);
+    if (len > 16) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    char id[24];
+    char name[64];
+} user_entry_t;
+
+static int cmp_user_asc(const void *a, const void *b) {
+    const user_entry_t *ua = (const user_entry_t *)a;
+    const user_entry_t *ub = (const user_entry_t *)b;
+    return strcmp(ua->id, ub->id);
+}
 #endif
+
+void sys_append_users_json(strbuf_t *sb) {
+    sb_appendf(sb, "[");
+#ifdef HOST_SIM
+    sb_appendf(sb, "{\"user\":\"10000000\",\"user_name\":\"Usuario1\"}");
+#else
+    DIR *hd = opendir("/user/home");
+    if (!hd) {
+        sb_appendf(sb, "]");
+        return;
+    }
+    user_entry_t users[32];
+    int count = 0;
+    struct dirent *u;
+    while ((u = readdir(hd)) != NULL && count < 32) {
+        if (!is_valid_home_user_id(u->d_name)) continue;
+        char full[256];
+        struct stat st;
+        snprintf(full, sizeof(full), "/user/home/%s", u->d_name);
+        if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        snprintf(users[count].id, sizeof(users[count].id), "%s", u->d_name);
+        resolve_user_name(u->d_name, users[count].name, sizeof(users[count].name));
+        count++;
+    }
+    closedir(hd);
+    if (count > 1) {
+        qsort(users, (size_t)count, sizeof(users[0]), cmp_user_asc);
+    }
+    for (int i = 0; i < count; i++) {
+        char esc_u[64], esc_un[128];
+        json_escape(users[i].id, esc_u, sizeof(esc_u));
+        json_escape(users[i].name, esc_un, sizeof(esc_un));
+        sb_appendf(sb, "%s{\"user\":\"%s\",\"user_name\":\"%s\"}",
+                   i > 0 ? "," : "", esc_u, esc_un);
+    }
+#endif
+    sb_appendf(sb, "]");
+}
 
 void sys_append_saves_json(strbuf_t *sb) {
     sb_appendf(sb, "[");
@@ -491,6 +553,8 @@ typedef struct {
 
 #include <dlfcn.h>
 
+extern int32_t sceUserServiceGetForegroundUser(uint32_t *userId);
+
 static int (*p_sceLncUtilInitialize)(void) = NULL;
 static int (*p_sceLncUtilLaunchApp)(const char *titleId, const char *args, lnc_app_param_t *param) = NULL;
 static int (*p_sceLncUtilKillApp)(uint32_t appId) = NULL;
@@ -509,10 +573,7 @@ static void ensure_lnc_service(void) {
             p_sceLncUtilKillApp = dlsym(h, "sceLncUtilKillApp");
             if (p_sceLncUtilInitialize) p_sceLncUtilInitialize();
         }
-        void *hu = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_LAZY);
-        if (hu) {
-            p_sceUserServiceGetForegroundUser = dlsym(hu, "sceUserServiceGetForegroundUser");
-        }
+        p_sceUserServiceGetForegroundUser = sceUserServiceGetForegroundUser;
         g_lnc_init = 1;
     }
     pthread_mutex_unlock(&g_svc_lock);

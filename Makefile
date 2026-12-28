@@ -36,7 +36,7 @@ SRCS := \
 	backend/src/http_server.c
 
 CFLAGS       += -Wall -Werror -O2 -g -pthread -Ibackend/include -Wno-unused-command-line-argument
-ELF_LDFLAGS  :=
+ELF_LDFLAGS  := -lSceUserService
 HOST_LDFLAGS := -pthread
 
 .PHONY: all assets host clean test check-ps4-sdk

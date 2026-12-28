@@ -392,6 +392,10 @@ static void handle_api_library(int client_fd) {
     sys_append_media_json(&sb);
     if (sb_check_oom(&sb) != 0) { send_sb_json(client_fd, &sb); return; }
 
+    if (sb_appendf(&sb, ",\"users\":") != 0) { send_sb_json(client_fd, &sb); return; }
+    sys_append_users_json(&sb);
+    if (sb_check_oom(&sb) != 0) { send_sb_json(client_fd, &sb); return; }
+
     if (sb_appendf(&sb, ",\"saves\":") != 0) { send_sb_json(client_fd, &sb); return; }
     sys_append_saves_json(&sb);
     if (sb_check_oom(&sb) != 0) { send_sb_json(client_fd, &sb); return; }
