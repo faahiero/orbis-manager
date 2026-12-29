@@ -60,6 +60,27 @@ body {
   white-space: nowrap;
   border: 0;
 }
+.om-file-link,
+.om-file-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  font: inherit;
+}
+.om-file-link {
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  color: inherit;
+  cursor: pointer;
+}
+.om-file-link:hover,
+.om-file-link:focus-visible {
+  color: var(--blue, #3b82f6);
+  text-decoration: underline;
+  outline: none;
+}
 .om-cell-actions {
   display: inline-flex;
   align-items: center;

@@ -45,15 +45,29 @@ export function FilesTab({
               const full = e.path || joinPath(browsePath, e.name);
               return (
                 <tr key={full}>
-                  <td className="mono">{e.is_dir ? '📁 ' : '📄 '}{e.name}</td>
+                  <td className="mono">
+                    {e.is_dir ? (
+                      <button
+                        type="button"
+                        className="om-file-link mono"
+                        onClick={() => onQuickPathClick(full)}
+                        title={`Abrir pasta ${e.name}`}
+                      >
+                        <span aria-hidden="true">📁</span>
+                        <span>{e.name}</span>
+                      </button>
+                    ) : (
+                      <span className="om-file-label">
+                        <span aria-hidden="true">📄</span>
+                        <span>{e.name}</span>
+                      </span>
+                    )}
+                  </td>
                   <td className="mono">{e.is_dir ? '-' : fmtSize(e.size)}</td>
                   <td>
                     <div className="om-cell-actions">
                       {e.is_dir ? (
-                        <>
-                          <button type="button" className="om-btn" onClick={() => onQuickPathClick(full)}>Abrir</button>
-                          <a className="om-btn" href={'/api/files/zip?path=' + encodeURIComponent(full)}>Baixar .zip</a>
-                        </>
+                        <a className="om-btn" href={'/api/files/zip?path=' + encodeURIComponent(full)}>Baixar .zip</a>
                       ) : (
                         <>
                           <button type="button" className="om-btn" onClick={() => onOpenPreview(full, e.name, e.size)}>Preview</button>
