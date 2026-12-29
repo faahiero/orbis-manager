@@ -30,6 +30,34 @@
 static _Atomic int     g_running = 1;
 static int             g_server_fd = -1;
 static time_t          g_start_time = 0;
+static struct timespec g_start_mono = { 0, 0 };
+static int             g_start_mono_ok = 0;
+
+static void reset_session_start(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        g_start_mono = ts;
+        g_start_mono_ok = 1;
+    } else {
+        g_start_mono_ok = 0;
+    }
+    g_start_time = time(NULL);
+}
+
+static long get_session_uptime_s(void) {
+    if (g_start_mono_ok) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec >= g_start_mono.tv_sec) {
+            return (long)(now.tv_sec - g_start_mono.tv_sec);
+        }
+    }
+    time_t now = time(NULL);
+    if (g_start_time <= 0 || now < g_start_time) {
+        g_start_time = now;
+        return 0;
+    }
+    return (long)(now - g_start_time);
+}
 static pthread_mutex_t g_worker_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_active_workers = 0;
 
@@ -308,7 +336,7 @@ static void handle_api_status(int client_fd) {
     thermal_get_state(&fan_mode, &target, &alert, &cur);
     if (temp == 0) temp = cur;
 
-    long uptime = (long)(time(NULL) - g_start_time);
+    long uptime = get_session_uptime_s();
     strbuf_t sb;
     if (sb_init(&sb, 16384) != 0) {
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false}");
@@ -811,6 +839,11 @@ static void handle_client(int client_fd) {
         extract_form_param(body_buf, "mode", mode, sizeof(mode));
         extract_form_param(body_buf, "target", target, sizeof(target));
         extract_form_param(body_buf, "alert", alert, sizeof(alert));
+        if (mode[0] == '\0' && target[0] == '\0' && alert[0] == '\0') {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Informe mode, target ou alert\"}");
+            free(req);
+            return;
+        }
         thermal_set_profile(mode[0] ? mode : NULL, target[0] ? atoi(target) : 0, alert[0] ? atoi(alert) : 0);
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
@@ -988,7 +1021,7 @@ static void *client_worker_fn(void *arg) {
 }
 
 int http_server_run(void) {
-    g_start_time = time(NULL);
+    reset_session_start();
     g_running = 1;
 
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);

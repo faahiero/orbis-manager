@@ -317,16 +317,30 @@ export default function App() {
     });
   };
 
+  const postForm = async (url, fields) => {
+    const body = typeof fields === 'string'
+      ? fields
+      : new URLSearchParams(
+          Object.entries(fields || {}).map(([k, v]) => [k, v ?? ''])
+        ).toString();
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+  };
+
   const setFan = async (params) => {
-    await fetch('/api/fan?' + params, { method: 'POST' });
-    showToast('Perfil térmico atualizado');
+    const r = await postForm('/api/fan', params);
+    const d = await r.json().catch(() => ({ ok: r.ok }));
+    showToast(r.ok && d.ok !== false ? 'Perfil térmico atualizado' : (d.error || 'Erro ao aplicar perfil térmico'));
     fetchStatus();
   };
 
   const powerAction = async (act, ask) => {
     setPowerOpen(false);
     const run = async () => {
-      await fetch('/api/power?action=' + act, { method: 'POST' });
+      await postForm('/api/power', { action: act });
       showToast(`Comando ${act} enviado`);
     };
     if (ask) {
@@ -341,32 +355,32 @@ export default function App() {
   };
 
   const runPayload = async (name) => {
-    const r = await fetch('/api/payload/run?name=' + encodeURIComponent(name), { method: 'POST' });
+    const r = await postForm('/api/payload/run', { name });
     const d = await r.json();
     showToast(d.ok ? `Payload iniciado: ${name}` : d.error || 'Erro');
   };
 
   const saveAutoload = async (seq) => {
     setAutoloadSeq(seq);
-    await fetch('/api/autoload/save?list=' + encodeURIComponent(seq.join(',')), { method: 'POST' });
+    await postForm('/api/autoload/save', { list: seq.join(',') });
     showToast('Autoloader salvo');
   };
 
   const installPkg = async (pkgPath) => {
-    const r = await fetch(`/api/pkg/install?path=${encodeURIComponent(pkgPath)}&post=${postAction}`, { method: 'POST' });
+    const r = await postForm('/api/pkg/install', { path: pkgPath, post: postAction });
     const d = await r.json();
     showToast(d.ok ? 'PKG adicionado à fila!' : (d.error || 'Erro ao iniciar instalação'));
     fetchStatus();
   };
 
   const launchApp = async (titleId) => {
-    const r = await fetch('/api/app/launch?title_id=' + encodeURIComponent(titleId), { method: 'POST' });
+    const r = await postForm('/api/app/launch', { title_id: titleId });
     const d = await r.json();
     showToast(d.ok ? `Abrindo ${titleId}...` : `Erro ao abrir (${d.code || ''})`);
   };
 
   const killApp = async (titleId) => {
-    const r = await fetch('/api/app/kill?title_id=' + encodeURIComponent(titleId), { method: 'POST' });
+    const r = await postForm('/api/app/kill', { title_id: titleId });
     const d = await r.json();
     showToast(d.ok ? `Fechado: ${titleId}` : `Erro ao fechar (${d.code || ''})`);
   };
@@ -376,7 +390,7 @@ export default function App() {
       title: 'Desinstalar Aplicativo',
       msg: `Desinstalar ${titleName} (${titleId})?`,
       onConfirm: async () => {
-        const r = await fetch('/api/app/uninstall?title_id=' + encodeURIComponent(titleId), { method: 'POST' });
+        const r = await postForm('/api/app/uninstall', { title_id: titleId });
         const d = await r.json();
         showToast(d.ok ? `Desinstalado: ${titleId}` : `Erro ao desinstalar (${d.code || ''})`);
         fetchLibrary();
@@ -397,7 +411,7 @@ export default function App() {
   };
 
   const ejectUsb = async (mp) => {
-    const r = await fetch('/api/usb/eject?mount=' + encodeURIComponent(mp), { method: 'POST' });
+    const r = await postForm('/api/usb/eject', { mount: mp });
     const d = await r.json();
     showToast(d.ok ? `${mp} pronto para remover!` : (d.error || 'Erro ao ejetar USB'));
     fetchStatus();
@@ -426,7 +440,7 @@ export default function App() {
       label: `Origem: ${full}`,
       btnLabel: 'Copiar',
       onSubmit: async (dest) => {
-        const r = await fetch(`/api/files/copy?from=${encodeURIComponent(full)}&to=${encodeURIComponent(dest)}`, { method: 'POST' });
+        const r = await postForm('/api/files/copy', { from: full, to: dest });
         const d = await r.json();
         showToast(d.ok ? 'Arquivo copiado!' : (d.error || 'Erro ao copiar'));
         loadFiles();
@@ -441,7 +455,7 @@ export default function App() {
       label: `Atual: ${full}`,
       btnLabel: 'Salvar',
       onSubmit: async (dest) => {
-        const r = await fetch(`/api/files/rename?from=${encodeURIComponent(full)}&to=${encodeURIComponent(dest)}`, { method: 'POST' });
+        const r = await postForm('/api/files/rename', { from: full, to: dest });
         const d = await r.json();
         showToast(d.ok ? 'Renomeado!' : (d.error || 'Erro ao renomear'));
         loadFiles();
@@ -454,7 +468,7 @@ export default function App() {
       title: 'Apagar Arquivo / Pasta',
       msg: `Tem certeza que deseja apagar ${full}?`,
       onConfirm: async () => {
-        const r = await fetch('/api/files/delete?path=' + encodeURIComponent(full), { method: 'POST' });
+        const r = await postForm('/api/files/delete', { path: full });
         const d = await r.json();
         showToast(d.ok ? 'Removido' : d.error || 'Erro');
         loadFiles();
@@ -476,7 +490,7 @@ export default function App() {
   };
 
   const handleTogglePlugin = async (name, enabled) => {
-    const r = await fetch(`/api/plugins/toggle?name=${encodeURIComponent(name)}&enabled=${enabled}`, { method: 'POST' });
+    const r = await postForm('/api/plugins/toggle', { name, enabled });
     const d = await r.json();
     showToast(d.ok ? `${name} ${enabled ? 'ativado' : 'desativado'}` : (d.error || 'Erro'));
     fetchLibrary();
@@ -490,23 +504,19 @@ export default function App() {
 
   const handleAutoBackupToggle = async () => {
     const next = status?.auto_backup_saves ? 0 : 1;
-    await fetch('/api/saves/autobackup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `enabled=${next}`,
-    });
+    await postForm('/api/saves/autobackup', { enabled: next });
     showToast(next ? 'Backup automático ao fechar jogo: ON' : 'Backup automático: OFF');
     fetchStatus();
   };
 
   const handleSaveFanRule = async (tid, mode) => {
-    await fetch(`/api/fan/rules?title_id=${encodeURIComponent(tid)}&mode=${mode}`, { method: 'POST' });
-    showToast('Regra salva');
+    const r = await postForm('/api/fan/rules', { title_id: tid, mode });
+    showToast(r.ok ? 'Regra salva' : 'Erro ao salvar regra');
     fetchLibrary();
   };
 
   const handleDeleteFanRule = async (tid) => {
-    await fetch(`/api/fan/rules?title_id=${encodeURIComponent(tid)}&mode=delete`, { method: 'POST' });
+    await postForm('/api/fan/rules', { title_id: tid, mode: 'delete' });
     fetchLibrary();
   };
 
@@ -519,7 +529,7 @@ export default function App() {
       title: 'Limpar Arquivo',
       msg: `Apagar ${path}?`,
       onConfirm: async () => {
-        await fetch('/api/files/delete?path=' + encodeURIComponent(path), { method: 'POST' });
+        await postForm('/api/files/delete', { path });
         showToast('Removido');
         fetchLibrary();
       },
@@ -528,18 +538,18 @@ export default function App() {
 
   const handlePostActionChange = (action) => {
     setPostAction(action);
-    fetch('/api/pkg/post?action=' + action, { method: 'POST' });
+    postForm('/api/pkg/post', { action });
   };
 
   const handleAutoDeleteToggle = async () => {
     const next = status?.pkg_job?.auto_delete ? 0 : 1;
-    await fetch(`/api/pkg/autodelete?enabled=${next}`, { method: 'POST' });
+    await postForm('/api/pkg/autodelete', { enabled: next });
     showToast(next ? 'Auto-apagar .pkg ativado (/data)' : 'Auto-apagar .pkg desativado');
     fetchStatus();
   };
 
   const handleSendNotify = (msg) => {
-    fetch('/api/notify?msg=' + encodeURIComponent(msg), { method: 'POST' });
+    postForm('/api/notify', { msg });
     showToast('Notificação enviada para a TV');
   };
 
@@ -804,7 +814,7 @@ export default function App() {
         onClose={() => setMkdirOpen(false)}
         basePath={browsePath}
         onCreate={async (name) => {
-          const r = await fetch('/api/files/mkdir?path=' + encodeURIComponent(joinPath(browsePath, name)), { method: 'POST' });
+          const r = await postForm('/api/files/mkdir', { path: joinPath(browsePath, name) });
           const d = await r.json();
           showToast(d.ok ? 'Pasta criada!' : (d.error || 'Erro ao criar pasta'));
           loadFiles();
