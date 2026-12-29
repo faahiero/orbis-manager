@@ -1,3 +1,0 @@
-mode=balanced
-target=70
-alert=80

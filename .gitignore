@@ -5,6 +5,9 @@ OrbisMgr-host.dSYM/
 backend/include/assets.h
 backend/vendor/sqlite3/*.o
 smoke-results.xml
+fan_profile.txt
+fan_rules.txt
+autobackup.txt
 
 # Frontend dependencies & build
 frontend/node_modules/
