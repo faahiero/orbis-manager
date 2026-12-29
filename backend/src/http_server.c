@@ -747,6 +747,55 @@ static void handle_client(int client_fd) {
         return;
     }
 
+    if (route_is(req, "GET", "/api/pkg/pc/list")) {
+        char host[64] = {0}, port_str[16] = {0};
+        int port = 0;
+        extract_query_param(req, "host", host, sizeof(host));
+        if (extract_query_param(req, "port", port_str, sizeof(port_str)) == 0 && port_str[0] != '\0') {
+            port = (int)strtol(port_str, NULL, 10);
+        }
+        strbuf_t sb;
+        if (sb_init(&sb, 4096) != 0) {
+            send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false}");
+            free(req);
+            return;
+        }
+        pkg_mgr_pc_list(host, port, &sb);
+        send_sb_json(client_fd, &sb);
+        free(req);
+        return;
+    }
+
+    if (route_is(req, "POST", "/api/pkg/pc/install")) {
+        char body_buf[4096];
+        if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
+            free(req);
+            return;
+        }
+        char name[256] = {0}, host[64] = {0}, port_str[16] = {0}, post[16] = {0};
+        extract_form_param(body_buf, "name", name, sizeof(name));
+        extract_form_param(body_buf, "host", host, sizeof(host));
+        extract_form_param(body_buf, "post", post, sizeof(post));
+        int port = 0;
+        if (extract_form_param(body_buf, "port", port_str, sizeof(port_str)) == 0 && port_str[0] != '\0') {
+            port = (int)strtol(port_str, NULL, 10);
+        }
+        int rc = pkg_mgr_pc_install_async(host, port, name, post);
+        if (rc == -2) {
+            send_http_json(client_fd, "409 Conflict", "{\"ok\":false,\"error\":\"Ja existe um download do PC em andamento\"}");
+            free(req);
+            return;
+        }
+        if (rc != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Nome ou host do PC invalido\"}");
+            free(req);
+            return;
+        }
+        send_http_json(client_fd, "202 Accepted", "{\"ok\":true,\"started\":true}");
+        free(req);
+        return;
+    }
+
     if (route_is(req, "GET", "/api/plugins")) {
         strbuf_t sb;
         if (sb_init(&sb, 4096) != 0) {

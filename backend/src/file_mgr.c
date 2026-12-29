@@ -598,6 +598,14 @@ static int extract_multipart_field(const char *body, size_t body_len, const char
     return -1;
 }
 
+static int is_single_data_pkg_target(const char *path) {
+    if (!path || strncmp(path, "/data/pkg/", 10) != 0) return 0;
+    if (has_dotdot_segment(path)) return 0;
+    const char *name = path + 10;
+    if (name[0] == '\0' || strcmp(name, ".") == 0 || strchr(name, '/') != NULL) return 0;
+    return 1;
+}
+
 void file_mgr_handle_upload(int client_fd, const char *req, const char *body_start, size_t body_avail) {
     char path[256];
     /* Try query string first (for backward compat) */
@@ -612,7 +620,17 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
             }
         }
     }
-    if (!is_writable_path(path)) {
+
+    int need_pkg_dir = is_single_data_pkg_target(path);
+    if (need_pkg_dir) {
+        /* Allow /data/pkg/<file> on a fresh PS4 before /data/pkg exists,
+         * without weakening symlink/traversal checks on /data or /data/pkg. */
+        if (!is_writable_path("/data/pkg")) {
+            orbis_log_add("ERR", "upload: is_writable_path failed for /data/pkg");
+            send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino nao permitido\"}");
+            return;
+        }
+    } else if (!is_writable_path(path)) {
         orbis_log_add("ERR", "upload: is_writable_path failed for path=%s", path);
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino nao permitido\"}");
         return;
@@ -631,23 +649,30 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     char full_path[PATH_MAX];
     virtual_to_full_path(path, full_path, sizeof(full_path));
 
+    if (need_pkg_dir) {
 #ifndef HOST_SIM
-    if (strncmp(path, "/data/pkg/", 10) == 0) {
-        mkdir("/data/pkg", 0755);
-    }
+        if (mkdir("/data/pkg", 0755) != 0 && errno != EEXIST) {
+            orbis_log_add("ERR", "upload: falha ao criar /data/pkg (errno=%d)", errno);
+            send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao criar /data/pkg\"}");
+            return;
+        }
 #else
-    if (strncmp(path, "/data/pkg/", 10) == 0) {
         char pkg_path[PATH_MAX];
         const char *root = get_host_root();
         snprintf(pkg_path, sizeof(pkg_path), "%s/data/pkg", root);
-        mkdir(pkg_path, 0755);
-    } else if (strncmp(path, "./pkg/", 6) == 0 || strncmp(path, "/pkg/", 5) == 0) {
-        char pkg_path[PATH_MAX];
-        const char *root = get_host_root();
-        snprintf(pkg_path, sizeof(pkg_path), "%s/pkg", root);
-        mkdir(pkg_path, 0755);
-    }
+        if (mkdir(pkg_path, 0755) != 0 && errno != EEXIST) {
+            orbis_log_add("ERR", "upload: falha ao criar %s (errno=%d)", pkg_path, errno);
+            send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Falha ao criar /data/pkg\"}");
+            return;
+        }
 #endif
+        /* Re-validate target path now that /data/pkg exists (rejects symlink target). */
+        if (!is_writable_path(path)) {
+            orbis_log_add("ERR", "upload: is_writable_path failed for path=%s", path);
+            send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino nao permitido\"}");
+            return;
+        }
+    }
 
     FILE *fp = fopen(full_path, "wb");
     if (!fp) {

@@ -727,6 +727,16 @@ static void get_cfg_copy(AutoSyncConfig *out) {
     pthread_mutex_unlock(&g_as_lock);
 }
 
+int autosync_get_server_ip(char *out, size_t out_len) {
+    if (!out || out_len == 0) return -1;
+    out[0] = '\0';
+    AutoSyncConfig cfg;
+    get_cfg_copy(&cfg);
+    if (cfg.server_ip[0] == '\0' || strlen(cfg.server_ip) >= out_len) return -1;
+    snprintf(out, out_len, "%s", cfg.server_ip);
+    return 0;
+}
+
 static void set_sync_status(int ok, const char *status, const char *err_msg) {
     pthread_mutex_lock(&g_as_lock);
     if (ok) {

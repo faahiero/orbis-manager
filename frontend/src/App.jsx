@@ -105,6 +105,7 @@ export default function App() {
   const fileHistIdxRef = useRef(0);
   const [entries, setEntries] = useState([]);
   const [pkgs, setPkgs] = useState([]);
+  const [pcPkgs, setPcPkgs] = useState(null);
   const [plugins, setPlugins] = useState([]);
   const [manualPkgPath, setManualPkgPath] = useState('');
   const [preview, setPreview] = useState(null);
@@ -212,6 +213,11 @@ export default function App() {
     if (res.ok) setPkgs(res.data.pkgs || []);
   };
 
+  const fetchPcPkgs = async () => {
+    const res = await getJson('/api/pkg/pc/list');
+    setPcPkgs(res.data || { ok: false, error: res.error || 'Falha ao consultar o PC' });
+  };
+
   const fetchFanRules = async () => {
     const res = await getJson('/api/fan/rules');
     if (res.ok) setFanRules(res.data.rules || []);
@@ -232,7 +238,7 @@ export default function App() {
     if (t === 'home' || t === 'saves' || t === 'media' || t === 'logs') {
       await fetchCoreLibrary();
     } else if (t === 'pkg') {
-      await fetchPkgs();
+      await Promise.all([fetchPkgs(), fetchPcPkgs()]);
     } else if (t === 'payloads') {
       await fetchPlugins();
     } else if (t === 'settings') {
@@ -506,6 +512,17 @@ export default function App() {
       return false;
     }
     showToast('PKG adicionado à fila!');
+    fetchStatus();
+    return true;
+  };
+
+  const installPcPkg = async (name) => {
+    const res = await postJson('/api/pkg/pc/install', { name, post: postAction });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao baixar do PC');
+      return false;
+    }
+    showToast('Transferindo do PC para o PS4...');
     fetchStatus();
     return true;
   };
@@ -965,6 +982,9 @@ export default function App() {
               {tab === 'pkg' && (
                 <PkgTab
                   pkgs={pkgs}
+                  pcPkgs={pcPkgs}
+                  onRefreshPc={fetchPcPkgs}
+                  onInstallPcPkg={installPcPkg}
                   status={status}
                   postAction={postAction}
                   manualPkgPath={manualPkgPath}
