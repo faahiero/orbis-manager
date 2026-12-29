@@ -18,6 +18,8 @@ typedef struct {
     bool has_account_id;
     uint64_t savedata_blocks;
     bool has_savedata_blocks;
+    uint32_t savedata_list_param;
+    bool has_savedata_list_param;
 } AutoSyncSfoInfo;
 
 /*
@@ -56,6 +58,20 @@ int autosync_sfo_patch_params_user_id(uint8_t *buf, size_t size, uint32_t user_i
  * Retorna 0 em sucesso, 1 se o SFO não possuir PARAMS compatível, -1 em erro.
  */
 int autosync_sfo_patch_params_psid(uint8_t *buf, size_t size, const uint8_t psid[16]);
+
+/*
+ * Atualiza in-place o campo SAVEDATA_DIRECTORY (UTF-8) com verificação de
+ * limites (strlen + 1 <= data_max), unicidade e não-sobreposição.
+ * Retorna 0 em sucesso, 1 se ausente, -1 em erro.
+ */
+int autosync_sfo_patch_savedata_dir(uint8_t *buf, size_t size, const char *dir_name);
+
+/*
+ * Atualiza in-place o campo SAVEDATA_BLOCKS (4 ou 8 bytes LE) com verificação
+ * de formato, unicidade e não-sobreposição.
+ * Retorna 0 em sucesso, 1 se ausente, -1 em erro.
+ */
+int autosync_sfo_patch_savedata_blocks(uint8_t *buf, size_t size, uint64_t blocks);
 
 /* Helpers estritos de conversão de Account ID (8 bytes LE <-> 16 hex chars). */
 int autosync_hex_to_aid_le(const char *hex, uint8_t out_le[8]);

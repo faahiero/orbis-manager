@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState, Suspense, lazy } from 'react';
 import { ICONS, NAV_GROUPS, ALL_ITEMS } from './constants';
 import { useToast } from './hooks';
-import { joinPath, fmtTime, fmtSize } from './utils/format';
-import { MatrixChart } from './components/ui/MatrixChart';
+import { joinPath } from './utils/format';
 import { QRCodeModal } from './components/ui/QRCodeModal';
 import { ConfirmModal } from './components/modals/ConfirmModal';
 import { PromptModal } from './components/modals/PromptModal';
@@ -25,8 +24,64 @@ const ProcessesTab = lazy(() => import('./components/tabs/ProcessesTab'));
 const LogsTab = lazy(() => import('./components/tabs/LogsTab'));
 const SettingsTab = lazy(() => import('./components/tabs/SettingsTab'));
 
+const TEXT_PREVIEW_RE = /\.(txt|log|ini|json|md|c|h|js|css|html|xml|cfg|conf|yaml|yml|sh|csv)$/;
+
 function LoadingFallback() {
   return <div className="om-card" style={{ textAlign: 'center', padding: 40 }}>Carregando...</div>;
+}
+
+async function parseResponseJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+async function getJson(url) {
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    const data = await parseResponseJson(r);
+    if (!r.ok || data?.ok === false) {
+      return {
+        ok: false,
+        status: r.status,
+        data,
+        error: data?.error || `Erro HTTP ${r.status}`,
+      };
+    }
+    return { ok: true, status: r.status, data: data || {}, error: '' };
+  } catch {
+    return { ok: false, status: 0, data: null, error: 'Erro de rede ao conectar ao servidor' };
+  }
+}
+
+async function postJson(url, fields) {
+  try {
+    const hasBody = fields !== undefined && fields !== null;
+    const init = { method: 'POST' };
+    if (hasBody) {
+      init.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+      init.body = typeof fields === 'string'
+        ? fields
+        : new URLSearchParams(
+            Object.entries(fields).map(([k, v]) => [k, v ?? ''])
+          ).toString();
+    }
+    const r = await fetch(url, init);
+    const data = await parseResponseJson(r);
+    if (!r.ok || data?.ok === false) {
+      return {
+        ok: false,
+        status: r.status,
+        data,
+        error: data?.error || `Erro HTTP ${r.status}`,
+      };
+    }
+    return { ok: true, status: r.status, data: data || {}, error: '' };
+  } catch {
+    return { ok: false, status: 0, data: null, error: 'Erro de rede ao conectar ao servidor' };
+  }
 }
 
 export default function App() {
@@ -37,21 +92,19 @@ export default function App() {
   const [lib, setLib] = useState({ apps: [], media: [], saves: [], logs: [] });
   const [online, setOnline] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdFilter, setCmdFilter] = useState('');
   const [powerOpen, setPowerOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
 
   const fallbackHostSim = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
   const isHostSim = typeof status?.host_sim === 'boolean' ? status.host_sim : fallbackHostSim;
-  const quickPaths = isHostSim ? ['.'] : ['/data', '/data/payloads', '/user/av_contents', '/mnt/usb0'];
-  const [browsePath, setBrowsePath] = useState(fallbackHostSim ? '.' : '/data');
+  const quickPaths = isHostSim ? ['/data'] : ['/data', '/data/payloads', '/user/av_contents', '/mnt/usb0'];
+  const [browsePath, setBrowsePath] = useState('/data');
   const [entries, setEntries] = useState([]);
   const [pkgs, setPkgs] = useState([]);
   const [plugins, setPlugins] = useState([]);
   const [manualPkgPath, setManualPkgPath] = useState('');
   const [preview, setPreview] = useState(null);
   const [mkdirOpen, setMkdirOpen] = useState(false);
-  const [mkdirName, setMkdirName] = useState('');
   const [promptModal, setPromptModal] = useState(null);
   const [promptVal, setPromptVal] = useState('');
   const [confirmModal, setConfirmModal] = useState(null);
@@ -59,11 +112,8 @@ export default function App() {
   const [qrUrl, setQrUrl] = useState('');
   const [postAction, setPostAction] = useState('none');
   const [fanRules, setFanRules] = useState([]);
-  const [ruleTid, setRuleTid] = useState('');
-  const [ruleMode, setRuleMode] = useState('cool');
   const [cleanupItems, setCleanupItems] = useState([]);
   const [klogText, setKlogText] = useState('');
-  const [notifyText, setNotifyText] = useState('');
   const [autoloadSeq, setAutoloadSeq] = useState([]);
   const [manualTemp, setManualTemp] = useState(79);
   const [alertTemp, setAlertTemp] = useState(80);
@@ -72,12 +122,15 @@ export default function App() {
   const [ramHist, setRamHist] = useState([]);
   const [fanHist, setFanHist] = useState([]);
   const [diskHist, setDiskHist] = useState([]);
+
   const fanSyncedRef = useRef(false);
   const postSyncedRef = useRef(false);
   const autoloadSyncedRef = useRef(false);
   const tabRef = useRef(tab);
   const xhrRef = useRef(null);
-  const toastTimerRef = useRef(null);
+  const topRightRef = useRef(null);
+  const statusInFlightRef = useRef(false);
+  const tabInFlightRef = useRef(false);
 
   const { toast, showToast } = useToast();
 
@@ -93,11 +146,28 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (!powerOpen && !notifyOpen) return;
+    const onMouseDown = (e) => {
+      if (topRightRef.current && !topRightRef.current.contains(e.target)) {
+        setPowerOpen(false);
+        setNotifyOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [powerOpen, notifyOpen]);
+
   const fetchStatus = async () => {
+    if (statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
     try {
-      const r = await fetch('/api/status', { cache: 'no-store' });
-      if (!r.ok) throw new Error('offline');
-      const d = await r.json();
+      const res = await getJson('/api/status');
+      if (!res.ok) {
+        setOnline(false);
+        return;
+      }
+      const d = res.data;
       setStatus(d);
       setOnline(true);
       if (d.fan && !fanSyncedRef.current) {
@@ -123,56 +193,34 @@ export default function App() {
       if (md) {
         setDiskHist((prev) => [...prev.slice(-5), Math.round(md.used_pct || 0)]);
       }
-    } catch {
-      setOnline(false);
+    } finally {
+      statusInFlightRef.current = false;
     }
   };
 
   const fetchCoreLibrary = async () => {
-    try {
-      const r = await fetch('/api/library', { cache: 'no-store' });
-      if (r.ok) setLib(await r.json());
-    } catch {}
+    const res = await getJson('/api/library');
+    if (res.ok) setLib(res.data);
   };
 
   const fetchPkgs = async () => {
-    try {
-      const pr = await fetch('/api/pkg/list', { cache: 'no-store' });
-      if (pr.ok) {
-        const pd = await pr.json();
-        setPkgs(pd.pkgs || []);
-      }
-    } catch {}
+    const res = await getJson('/api/pkg/list');
+    if (res.ok) setPkgs(res.data.pkgs || []);
   };
 
   const fetchFanRules = async () => {
-    try {
-      const fr = await fetch('/api/fan/rules', { cache: 'no-store' });
-      if (fr.ok) {
-        const fd = await fr.json();
-        setFanRules(fd.rules || []);
-      }
-    } catch {}
+    const res = await getJson('/api/fan/rules');
+    if (res.ok) setFanRules(res.data.rules || []);
   };
 
   const fetchCleanup = async () => {
-    try {
-      const cr = await fetch('/api/cleanup/scan', { cache: 'no-store' });
-      if (cr.ok) {
-        const cd = await cr.json();
-        setCleanupItems(cd.items || []);
-      }
-    } catch {}
+    const res = await getJson('/api/cleanup/scan');
+    if (res.ok) setCleanupItems(res.data.items || []);
   };
 
   const fetchPlugins = async () => {
-    try {
-      const plr = await fetch('/api/plugins', { cache: 'no-store' });
-      if (plr.ok) {
-        const pld = await plr.json();
-        setPlugins(pld.plugins || []);
-      }
-    } catch {}
+    const res = await getJson('/api/plugins');
+    if (res.ok) setPlugins(res.data.plugins || []);
   };
 
   const fetchTabData = async (activeTab) => {
@@ -194,14 +242,14 @@ export default function App() {
 
   const loadFiles = async (p) => {
     const target = p ?? browsePath;
-    const r = await fetch('/api/files?path=' + encodeURIComponent(target), { cache: 'no-store' });
-    const d = await r.json();
-    if (!d.ok) {
-      showToast(d.error || 'Erro ao abrir pasta');
-      return;
+    const res = await getJson('/api/files?path=' + encodeURIComponent(target));
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao abrir pasta');
+      return false;
     }
-    setBrowsePath(d.path);
-    setEntries(d.entries || []);
+    setBrowsePath(res.data.path || target);
+    setEntries(res.data.entries || []);
+    return true;
   };
 
   useEffect(() => {
@@ -214,8 +262,28 @@ export default function App() {
   useEffect(() => {
     fetchStatus();
     fetchCoreLibrary();
-    const t1 = setInterval(fetchStatus, 2000);
-    const t2 = setInterval(() => fetchTabData(tabRef.current), 15000);
+
+    const pollStatus = () => {
+      if (document.hidden) return;
+      fetchStatus();
+    };
+    const pollTab = () => {
+      if (document.hidden || tabInFlightRef.current) return;
+      tabInFlightRef.current = true;
+      Promise.resolve(fetchTabData(tabRef.current)).finally(() => {
+        tabInFlightRef.current = false;
+      });
+    };
+
+    const t1 = setInterval(pollStatus, 2000);
+    const t2 = setInterval(pollTab, 15000);
+
+    const onVisibility = () => {
+      if (!document.hidden) {
+        pollStatus();
+        pollTab();
+      }
+    };
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -231,34 +299,52 @@ export default function App() {
         setQrOpen(false);
       }
     };
+
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('keydown', onKey);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('keydown', onKey);
+      if (xhrRef.current) {
+        xhrRef.current.abort();
+        xhrRef.current = null;
+      }
     };
   }, []);
 
-  const openPreview = (full, name, sizeBytes = 0) => {
+  const openPreview = async (full, name = '', sizeBytes = 0) => {
+    if (!full) return;
     const lower = name.toLowerCase();
     const url = `/api/files/download?path=${encodeURIComponent(full)}&inline=1`;
     if (/\.(png|jpg|jpeg|gif|webp)$/.test(lower)) {
       setPreview({ type: 'image', name, url });
     } else if (/\.(mp4|webm)$/.test(lower)) {
       setPreview({ type: 'video', name, url });
-    } else if (/\.(txt|log|ini|json|md|c|h)$/.test(lower)) {
+    } else if (TEXT_PREVIEW_RE.test(lower)) {
       if (sizeBytes > 512 * 1024) {
         showToast('Arquivo grande (> 512 KB): iniciando download');
         window.location.href = `/api/files/download?path=${encodeURIComponent(full)}`;
         return;
       }
-      fetch(url).then((r) => r.text()).then((text) => setPreview({ type: 'text', name, path: full, text, edited: text }));
+      try {
+        const r = await fetch(url, { cache: 'no-store' });
+        if (!r.ok) {
+          showToast(`Erro ao carregar preview (HTTP ${r.status})`);
+          return;
+        }
+        const text = await r.text();
+        setPreview({ type: 'text', name, path: full, text });
+      } catch {
+        showToast('Erro de rede ao abrir preview');
+      }
     } else {
       window.location.href = `/api/files/download?path=${encodeURIComponent(full)}`;
     }
   };
 
-  const openQrModal = async () => {
+  const openQrModal = () => {
     const url = status ? `http://${status.ip}:${status.port}` : window.location.origin;
     setQrUrl(url);
     setQrOpen(true);
@@ -305,7 +391,9 @@ export default function App() {
     xhr.send(file);
   };
 
-  const cancelUpload = () => { if (xhrRef.current) xhrRef.current.abort(); };
+  const cancelUpload = () => {
+    if (xhrRef.current) xhrRef.current.abort();
+  };
 
   const uploadFile = (e) => {
     const f = e.target.files?.[0];
@@ -317,31 +405,27 @@ export default function App() {
     });
   };
 
-  const postForm = async (url, fields) => {
-    const body = typeof fields === 'string'
-      ? fields
-      : new URLSearchParams(
-          Object.entries(fields || {}).map(([k, v]) => [k, v ?? ''])
-        ).toString();
-    return fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
-    });
-  };
-
   const setFan = async (params) => {
-    const r = await postForm('/api/fan', params);
-    const d = await r.json().catch(() => ({ ok: r.ok }));
-    showToast(r.ok && d.ok !== false ? 'Perfil térmico atualizado' : (d.error || 'Erro ao aplicar perfil térmico'));
+    const res = await postJson('/api/fan', params);
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao aplicar perfil térmico');
+      return false;
+    }
+    showToast('Perfil térmico atualizado');
     fetchStatus();
+    return true;
   };
 
   const powerAction = async (act, ask) => {
     setPowerOpen(false);
     const run = async () => {
-      await postForm('/api/power', { action: act });
+      const res = await postJson('/api/power', { action: act });
+      if (!res.ok) {
+        showToast(res.error || `Erro ao executar comando ${act}`);
+        return false;
+      }
       showToast(`Comando ${act} enviado`);
+      return true;
     };
     if (ask) {
       setConfirmModal({
@@ -355,34 +439,57 @@ export default function App() {
   };
 
   const runPayload = async (name) => {
-    const r = await postForm('/api/payload/run', { name });
-    const d = await r.json();
-    showToast(d.ok ? `Payload iniciado: ${name}` : d.error || 'Erro');
+    const res = await postJson('/api/payload/run', { name });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao executar payload');
+      return false;
+    }
+    showToast(`Payload iniciado: ${name}`);
+    return true;
   };
 
   const saveAutoload = async (seq) => {
+    const res = await postJson('/api/autoload/save', { list: seq.join(',') });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao salvar autoloader');
+      return false;
+    }
     setAutoloadSeq(seq);
-    await postForm('/api/autoload/save', { list: seq.join(',') });
     showToast('Autoloader salvo');
+    return true;
   };
 
   const installPkg = async (pkgPath) => {
-    const r = await postForm('/api/pkg/install', { path: pkgPath, post: postAction });
-    const d = await r.json();
-    showToast(d.ok ? 'PKG adicionado à fila!' : (d.error || 'Erro ao iniciar instalação'));
+    const res = await postJson('/api/pkg/install', { path: pkgPath, post: postAction });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao iniciar instalação');
+      return false;
+    }
+    showToast('PKG adicionado à fila!');
     fetchStatus();
+    return true;
   };
 
   const launchApp = async (titleId) => {
-    const r = await postForm('/api/app/launch', { title_id: titleId });
-    const d = await r.json();
-    showToast(d.ok ? `Abrindo ${titleId}...` : `Erro ao abrir (${d.code || ''})`);
+    const res = await postJson('/api/app/launch', { title_id: titleId });
+    if (!res.ok) {
+      const code = res.data?.code ? ` (${res.data.code})` : '';
+      showToast(res.data?.error || `Erro ao abrir${code || ': ' + res.error}`);
+      return false;
+    }
+    showToast(`Abrindo ${titleId}...`);
+    return true;
   };
 
   const killApp = async (titleId) => {
-    const r = await postForm('/api/app/kill', { title_id: titleId });
-    const d = await r.json();
-    showToast(d.ok ? `Fechado: ${titleId}` : `Erro ao fechar (${d.code || ''})`);
+    const res = await postJson('/api/app/kill', { title_id: titleId });
+    if (!res.ok) {
+      const code = res.data?.code ? ` (${res.data.code})` : '';
+      showToast(res.data?.error || `Erro ao fechar${code || ': ' + res.error}`);
+      return false;
+    }
+    showToast(`Fechado: ${titleId}`);
+    return true;
   };
 
   const uninstallApp = (titleId, titleName) => {
@@ -390,10 +497,15 @@ export default function App() {
       title: 'Desinstalar Aplicativo',
       msg: `Desinstalar ${titleName} (${titleId})?`,
       onConfirm: async () => {
-        const r = await postForm('/api/app/uninstall', { title_id: titleId });
-        const d = await r.json();
-        showToast(d.ok ? `Desinstalado: ${titleId}` : `Erro ao desinstalar (${d.code || ''})`);
-        fetchLibrary();
+        const res = await postJson('/api/app/uninstall', { title_id: titleId });
+        if (!res.ok) {
+          const code = res.data?.code ? ` (${res.data.code})` : '';
+          showToast(res.data?.error || `Erro ao desinstalar${code || ': ' + res.error}`);
+          return false;
+        }
+        showToast(`Desinstalado: ${titleId}`);
+        fetchCoreLibrary();
+        return true;
       },
     });
   };
@@ -406,23 +518,28 @@ export default function App() {
     startUploadXhr(f, dest, async () => {
       showToast('PKG enviado! Enfileirando instalação...');
       await installPkg(dest);
-      fetchLibrary();
+      fetchPkgs();
     });
   };
 
   const ejectUsb = async (mp) => {
-    const r = await postForm('/api/usb/eject', { mount: mp });
-    const d = await r.json();
-    showToast(d.ok ? `${mp} pronto para remover!` : (d.error || 'Erro ao ejetar USB'));
+    const res = await postJson('/api/usb/eject', { mount: mp });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao ejetar USB');
+      return false;
+    }
+    showToast(`${mp} pronto para remover!`);
     fetchStatus();
+    return true;
   };
 
   const fetchKlog = async () => {
-    const r = await fetch('/api/klog', { cache: 'no-store' });
-    if (r.ok) {
-      const d = await r.json();
-      setKlogText(d.klog || '');
+    const res = await getJson('/api/klog');
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao ler klog');
+      return;
     }
+    setKlogText(res.data.klog || '');
   };
 
   const currentTab = ALL_ITEMS.find((i) => i.id === tab);
@@ -440,10 +557,14 @@ export default function App() {
       label: `Origem: ${full}`,
       btnLabel: 'Copiar',
       onSubmit: async (dest) => {
-        const r = await postForm('/api/files/copy', { from: full, to: dest });
-        const d = await r.json();
-        showToast(d.ok ? 'Arquivo copiado!' : (d.error || 'Erro ao copiar'));
+        const res = await postJson('/api/files/copy', { from: full, to: dest });
+        if (!res.ok) {
+          showToast(res.error || 'Erro ao copiar');
+          return false;
+        }
+        showToast('Arquivo copiado!');
         loadFiles();
+        return true;
       },
     });
   };
@@ -455,10 +576,14 @@ export default function App() {
       label: `Atual: ${full}`,
       btnLabel: 'Salvar',
       onSubmit: async (dest) => {
-        const r = await postForm('/api/files/rename', { from: full, to: dest });
-        const d = await r.json();
-        showToast(d.ok ? 'Renomeado!' : (d.error || 'Erro ao renomear'));
+        const res = await postJson('/api/files/rename', { from: full, to: dest });
+        if (!res.ok) {
+          showToast(res.error || 'Erro ao renomear');
+          return false;
+        }
+        showToast('Renomeado!');
         loadFiles();
+        return true;
       },
     });
   };
@@ -468,89 +593,157 @@ export default function App() {
       title: 'Apagar Arquivo / Pasta',
       msg: `Tem certeza que deseja apagar ${full}?`,
       onConfirm: async () => {
-        const r = await postForm('/api/files/delete', { path: full });
-        const d = await r.json();
-        showToast(d.ok ? 'Removido' : d.error || 'Erro');
+        const res = await postJson('/api/files/delete', { path: full });
+        if (!res.ok) {
+          showToast(res.error || 'Erro ao remover');
+          return false;
+        }
+        showToast('Removido');
         loadFiles();
+        return true;
       },
     });
   };
 
   const handleSavePreview = async (path, content) => {
-    const r = await fetch('/api/files/save?path=' + encodeURIComponent(path), { method: 'POST', body: content });
-    const d = await r.json();
-    showToast(d.ok ? 'Arquivo salvo!' : (d.error || 'Erro ao salvar'));
-    if (d.ok) loadFiles();
+    try {
+      const r = await fetch('/api/files/save?path=' + encodeURIComponent(path), { method: 'POST', body: content });
+      const d = await parseResponseJson(r);
+      if (!r.ok || d?.ok === false) {
+        showToast(d?.error || `Erro ao salvar (HTTP ${r.status})`);
+        return false;
+      }
+      showToast('Arquivo salvo!');
+      loadFiles();
+      return true;
+    } catch {
+      showToast('Erro de rede ao salvar arquivo');
+      return false;
+    }
   };
 
   const handleClearQueue = async () => {
-    await fetch('/api/pkg/queue/clear', { method: 'POST' });
+    const res = await postJson('/api/pkg/queue/clear');
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao limpar fila');
+      return false;
+    }
     showToast('Fila limpa');
     fetchStatus();
+    return true;
   };
 
   const handleTogglePlugin = async (name, enabled) => {
-    const r = await postForm('/api/plugins/toggle', { name, enabled });
-    const d = await r.json();
-    showToast(d.ok ? `${name} ${enabled ? 'ativado' : 'desativado'}` : (d.error || 'Erro'));
-    fetchLibrary();
+    const res = await postJson('/api/plugins/toggle', { name, enabled });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao alterar plugin');
+      return false;
+    }
+    showToast(`${name} ${enabled ? 'ativado' : 'desativado'}`);
+    fetchPlugins();
+    return true;
   };
 
   const handleRunAutoloader = async () => {
-    const r = await fetch('/api/autoload/run', { method: 'POST' });
-    const d = await r.json();
-    showToast(`Autoloader executou ${d.ran || 0} payload(s)`);
+    const res = await postJson('/api/autoload/run');
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao executar autoloader');
+      return false;
+    }
+    showToast(`Autoloader executou ${res.data?.ran || 0} payload(s)`);
+    return true;
   };
 
   const handleAutoBackupToggle = async () => {
     const next = status?.auto_backup_saves ? 0 : 1;
-    await postForm('/api/saves/autobackup', { enabled: next });
+    const res = await postJson('/api/saves/autobackup', { enabled: next });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao alterar backup automático');
+      return false;
+    }
     showToast(next ? 'Backup automático ao fechar jogo: ON' : 'Backup automático: OFF');
     fetchStatus();
+    return true;
   };
 
   const handleSaveFanRule = async (tid, mode) => {
-    const r = await postForm('/api/fan/rules', { title_id: tid, mode });
-    showToast(r.ok ? 'Regra salva' : 'Erro ao salvar regra');
-    fetchLibrary();
+    const res = await postJson('/api/fan/rules', { title_id: tid, mode });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao salvar regra');
+      return false;
+    }
+    showToast('Regra salva');
+    fetchFanRules();
+    return true;
   };
 
   const handleDeleteFanRule = async (tid) => {
-    await postForm('/api/fan/rules', { title_id: tid, mode: 'delete' });
-    fetchLibrary();
+    const res = await postJson('/api/fan/rules', { title_id: tid, mode: 'delete' });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao remover regra');
+      return false;
+    }
+    showToast('Regra removida');
+    fetchFanRules();
+    return true;
   };
 
   const handleScanCleanup = async () => {
-    await fetchCleanup();
+    const res = await getJson('/api/cleanup/scan');
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao escanear arquivos');
+      return;
+    }
+    setCleanupItems(res.data.items || []);
   };
 
-  const handleDeleteCleanupItem = async (path) => {
+  const handleDeleteCleanupItem = (path) => {
     setConfirmModal({
       title: 'Limpar Arquivo',
       msg: `Apagar ${path}?`,
       onConfirm: async () => {
-        await postForm('/api/files/delete', { path });
+        const res = await postJson('/api/files/delete', { path });
+        if (!res.ok) {
+          showToast(res.error || 'Erro ao remover arquivo');
+          return false;
+        }
         showToast('Removido');
-        fetchLibrary();
+        fetchCleanup();
+        return true;
       },
     });
   };
 
-  const handlePostActionChange = (action) => {
+  const handlePostActionChange = async (action) => {
+    const res = await postJson('/api/pkg/post', { action });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao atualizar ação pós-instalação');
+      return false;
+    }
     setPostAction(action);
-    postForm('/api/pkg/post', { action });
+    return true;
   };
 
   const handleAutoDeleteToggle = async () => {
     const next = status?.pkg_job?.auto_delete ? 0 : 1;
-    await postForm('/api/pkg/autodelete', { enabled: next });
+    const res = await postJson('/api/pkg/autodelete', { enabled: next });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao alterar auto-apagar .pkg');
+      return false;
+    }
     showToast(next ? 'Auto-apagar .pkg ativado (/data)' : 'Auto-apagar .pkg desativado');
     fetchStatus();
+    return true;
   };
 
-  const handleSendNotify = (msg) => {
-    postForm('/api/notify', { msg });
+  const handleSendNotify = async (msg) => {
+    const res = await postJson('/api/notify', { msg });
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao enviar notificação');
+      return false;
+    }
     showToast('Notificação enviada para a TV');
+    return true;
   };
 
   return (
@@ -570,7 +763,9 @@ export default function App() {
             {g.items.map((item) => (
               <button
                 key={item.id}
+                type="button"
                 className={`om-nav-item ${tab === item.id ? 'active' : ''}`}
+                aria-current={tab === item.id ? 'page' : undefined}
                 onClick={() => setTab(item.id)}
               >
                 <span className="om-nav-left">
@@ -590,7 +785,7 @@ export default function App() {
           <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.4 }}>
             Acesse <span className="mono">{status ? `${status.ip}:${status.port}` : '7070'}</span> em qualquer aparelho na rede.
           </div>
-          <button className="om-qr-btn" onClick={openQrModal}>Mostrar QR Code</button>
+          <button type="button" className="om-qr-btn" onClick={openQrModal}>Mostrar QR Code</button>
         </div>
 
         <div className="om-status-foot">
@@ -612,22 +807,29 @@ export default function App() {
             <strong>{lang === 'pt' ? currentTab?.pt : currentTab?.en}</strong>
           </div>
 
-          <div className="om-top-right">
-            <button className="om-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Tema Claro/Escuro">
+          <div className="om-top-right" ref={topRightRef}>
+            <button type="button" className="om-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Tema Claro/Escuro">
               {theme === 'dark' ? '☀️ Claro' : '🌙 Escuro'}
             </button>
             <input
               className="om-search"
-              placeholder="Buscar jogos (Ctrl+K)..."
+              placeholder="Buscar jogos..."
+              aria-label="Buscar jogos"
               value={appSearch}
               onChange={(e) => setAppSearch(e.target.value)}
               onFocus={() => { if (tab !== 'home') setTab('home'); }}
             />
-            <button className="om-btn" onClick={() => setCmdOpen(true)}>Ctrl+K</button>
-            <button className="om-icon-btn" onClick={() => setLang(lang === 'pt' ? 'en' : 'pt')} title="Idioma">
+            <button type="button" className="om-btn om-btn-cmd" onClick={() => setCmdOpen(true)}>Ctrl+K</button>
+            <button
+              type="button"
+              className="om-icon-btn"
+              onClick={() => setLang(lang === 'pt' ? 'en' : 'pt')}
+              title="Idioma"
+              aria-label={`Alternar idioma (atual: ${lang.toUpperCase()})`}
+            >
               <span style={{ fontSize: 11, fontWeight: 700 }}>{lang.toUpperCase()}</span>
             </button>
-            <NotifyModal isOpen={notifyOpen} onClose={() => setNotifyOpen(false)} onSend={handleSendNotify} message={notifyText} />
+            <NotifyModal isOpen={notifyOpen} onClose={() => setNotifyOpen(false)} onSend={handleSendNotify} />
             <PowerDropdown
               isOpen={powerOpen}
               onClose={() => setPowerOpen(false)}
@@ -635,18 +837,35 @@ export default function App() {
               onExit={() => powerAction('exit', true)}
               onBuzzer={() => powerAction('buzzer', false)}
             />
-            <button className="om-icon-btn" onClick={() => { setNotifyOpen(!notifyOpen); setPowerOpen(false); }} title="Notificações TV">🔔</button>
-            <button className="om-icon-btn" onClick={() => { setPowerOpen(!powerOpen); setNotifyOpen(false); }} title="Energia">⏻</button>
+            <button
+              type="button"
+              className="om-icon-btn"
+              onClick={() => { setNotifyOpen((v) => !v); setPowerOpen(false); }}
+              title="Notificações TV"
+              aria-label="Notificações na TV"
+              aria-expanded={notifyOpen}
+            >
+              🔔
+            </button>
+            <button
+              type="button"
+              className="om-icon-btn"
+              onClick={() => { setPowerOpen((v) => !v); setNotifyOpen(false); }}
+              title="Energia"
+              aria-label="Menu de energia"
+              aria-expanded={powerOpen}
+            >
+              ⏻
+            </button>
           </div>
         </header>
 
-        <div className="om-scroll" onClick={() => { if (powerOpen) setPowerOpen(false); if (notifyOpen) setNotifyOpen(false); }}>
+        <div className="om-scroll">
           <div className="om-container">
             <Suspense fallback={<LoadingFallback />}>
               {uploadState && (
                 <UploadModal
                   isOpen={true}
-                  onClose={cancelUpload}
                   fileName={uploadState.name}
                   progress={uploadState.pct}
                   speed={uploadState.speedMbps}
@@ -671,7 +890,6 @@ export default function App() {
                   onLaunchApp={launchApp}
                   onKillApp={killApp}
                   onUninstallApp={uninstallApp}
-                  onRefresh={fetchLibrary}
                   onEjectUsb={ejectUsb}
                 />
               )}
@@ -689,7 +907,7 @@ export default function App() {
                     const idx = browsePath.lastIndexOf('/');
                     loadFiles(idx > 0 ? browsePath.slice(0, idx) : '/');
                   }}
-                  onMkdirClick={() => { setMkdirName(''); setMkdirOpen(true); }}
+                  onMkdirClick={() => setMkdirOpen(true)}
                   onUploadChange={uploadFile}
                   onOpenPreview={openPreview}
                   onCopyClick={handleCopyClick}
@@ -773,8 +991,6 @@ export default function App() {
                   lang={lang}
                   manualTemp={manualTemp}
                   alertTemp={alertTemp}
-                  ruleTid={ruleTid}
-                  ruleMode={ruleMode}
                   onSetTheme={setTheme}
                   onSetLang={setLang}
                   onSetFan={setFan}
@@ -784,7 +1000,6 @@ export default function App() {
                   onDeleteFanRule={handleDeleteFanRule}
                   onScanCleanup={handleScanCleanup}
                   onDeleteCleanupItem={handleDeleteCleanupItem}
-                  onRefresh={fetchLibrary}
                 />
               )}
             </Suspense>
@@ -801,7 +1016,7 @@ export default function App() {
 
       <CommandPalette
         isOpen={cmdOpen}
-        onClose={() => { setCmdOpen(false); setCmdFilter(''); }}
+        onClose={() => setCmdOpen(false)}
         tabs={ALL_ITEMS}
         currentTab={tab}
         onSelectTab={setTab}
@@ -814,10 +1029,14 @@ export default function App() {
         onClose={() => setMkdirOpen(false)}
         basePath={browsePath}
         onCreate={async (name) => {
-          const r = await postForm('/api/files/mkdir', { path: joinPath(browsePath, name) });
-          const d = await r.json();
-          showToast(d.ok ? 'Pasta criada!' : (d.error || 'Erro ao criar pasta'));
+          const res = await postJson('/api/files/mkdir', { path: joinPath(browsePath, name) });
+          if (!res.ok) {
+            showToast(res.error || 'Erro ao criar pasta');
+            return false;
+          }
+          showToast('Pasta criada!');
           loadFiles();
+          return true;
         }}
       />
 
@@ -846,7 +1065,7 @@ export default function App() {
         url={qrUrl}
       />
 
-      {toast && <div className="om-toast">{toast}</div>}
+      {toast && <div className="om-toast" role="status" aria-live="polite">{toast}</div>}
     </div>
   );
 }

@@ -11,6 +11,7 @@ export function PkgTab({
   onAutoDeleteToggle,
   onManualPathChange,
   onInstallPkg,
+  onClearQueue,
 }) {
   return (
     <div className="om-card">
@@ -19,7 +20,7 @@ export function PkgTab({
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="om-btn" onClick={onRefresh}>Atualizar Lista</button>
           <label className="om-btn primary">
-            Enviar &amp; Instalar .PKG <input type="file" accept=".pkg" style={{ display: 'none' }} onChange={onUploadAndInstall} />
+            Enviar &amp; Instalar .PKG <input type="file" accept=".pkg" className="sr-only" onChange={onUploadAndInstall} />
           </label>
         </div>
       </div>
@@ -60,8 +61,8 @@ export function PkgTab({
           <table className="om-table">
             <thead><tr><th>Arquivo</th><th>Title ID</th><th>Content ID</th><th>Tamanho</th><th>Ação</th></tr></thead>
             <tbody>
-              {pkgs.map((p, i) => (
-                <tr key={i}>
+              {pkgs.map((p) => (
+                <tr key={p.path || p.name}>
                   <td className="mono">{p.name}</td>
                   <td><span className="om-pill blue mono">{p.title_id}</span></td>
                   <td className="mono" style={{ fontSize: 11.5, color: 'var(--muted)' }}>{p.content_id}</td>

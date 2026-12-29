@@ -4,34 +4,49 @@
 
 #include <sys/stat.h>
 #include <dirent.h>
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
-#define MAX_PKGS      48
-#define MAX_PKG_QUEUE 16
+#define MAX_PKGS       48
+#define MAX_PKG_QUEUE  16
+#define PKG_PATH_CAP   512
+#define THREAD_STACK_SZ (512 * 1024)
 
 static pthread_mutex_t g_pkg_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_job_state[16] = "idle";
-static char g_job_path[256] = "";
+static char g_job_path[PKG_PATH_CAP] = "";
 static char g_job_post[16] = "none";
 static int  g_job_code = 0;
 static int  g_worker_active = 0;
 static int  g_auto_delete = 0;
-static char g_pkg_queue[MAX_PKG_QUEUE][256];
+static char g_pkg_queue[MAX_PKG_QUEUE][PKG_PATH_CAP];
 static int  g_q_count = 0;
 
+static int spawn_detached_thread(void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    pthread_attr_setstacksize(&attr, THREAD_STACK_SZ);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
 #ifndef HOST_SIM
-#include <dlfcn.h>
 #define SCE_SYSMODULE_INTERNAL_APPINSTUTIL 0x80000014
 
-static int (*p_sceSysmoduleLoadModuleInternal)(uint32_t id) = NULL;
-static int (*p_sceAppInstUtilInitialize)(void) = NULL;
-static int (*p_sceAppInstUtilAppInstallPkg)(const char *filePath, void *reserved) = NULL;
-static int (*p_sceAppInstUtilAppUnInstall)(const char *titleId) = NULL;
+extern int32_t sceSysmoduleLoadModuleInternal(uint32_t id);
+extern int32_t sceAppInstUtilInitialize(void);
+extern int32_t sceAppInstUtilAppInstallPkg(const char *filePath, void *reserved);
+extern int32_t sceAppInstUtilAppUnInstall(const char *titleId);
 
 static pthread_mutex_t g_appinst_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_appinst_ready = 0;
@@ -42,26 +57,9 @@ static int ensure_appinst_init(void) {
         pthread_mutex_unlock(&g_appinst_init_lock);
         return 0;
     }
-    void *h_sys = dlopen("/system/common/lib/libSceSysmodule.sprx", RTLD_LAZY);
-    if (h_sys) {
-        p_sceSysmoduleLoadModuleInternal = dlsym(h_sys, "sceSysmoduleLoadModuleInternal");
-        if (p_sceSysmoduleLoadModuleInternal) {
-            p_sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_APPINSTUTIL);
-        }
-    }
-    void *h_app = dlopen("/system/common/lib/libSceAppInstUtil.sprx", RTLD_LAZY);
-    if (!h_app) {
-        pthread_mutex_unlock(&g_appinst_init_lock);
-        return -1;
-    }
-    p_sceAppInstUtilInitialize = dlsym(h_app, "sceAppInstUtilInitialize");
-    p_sceAppInstUtilAppInstallPkg = dlsym(h_app, "sceAppInstUtilAppInstallPkg");
-    p_sceAppInstUtilAppUnInstall = dlsym(h_app, "sceAppInstUtilAppUnInstall");
-    if (!p_sceAppInstUtilInitialize) {
-        pthread_mutex_unlock(&g_appinst_init_lock);
-        return -1;
-    }
-    int rc = p_sceAppInstUtilInitialize();
+    int srec = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_APPINSTUTIL);
+    orbis_log_add("PKG", "sceSysmoduleLoadModuleInternal(APPINSTUTIL) = 0x%08x", (unsigned int)srec);
+    int rc = sceAppInstUtilInitialize();
     if (rc == 0 || (uint32_t)rc == 0x80a30001) {
         g_appinst_ready = 1;
         pthread_mutex_unlock(&g_appinst_init_lock);
@@ -70,7 +68,47 @@ static int ensure_appinst_init(void) {
     pthread_mutex_unlock(&g_appinst_init_lock);
     return rc;
 }
+#else
+static int get_sim_root(char *out, size_t out_len) {
+    const char *env_root = getenv("ORBIS_ROOT");
+    if (env_root && env_root[0] != '\0') {
+        char tmp[PATH_MAX];
+        if (realpath(env_root, tmp) != NULL && strlen(tmp) < out_len) {
+            snprintf(out, out_len, "%s", tmp);
+            return 0;
+        }
+        return -1;
+    }
+    char tmp[PATH_MAX];
+    if (!getcwd(tmp, sizeof(tmp)) || strlen(tmp) >= out_len) return -1;
+    snprintf(out, out_len, "%s", tmp);
+    return 0;
+}
+
+static int is_under_sim_root(const char *resolved) {
+    char root[PATH_MAX];
+    if (get_sim_root(root, sizeof(root)) != 0) return 0;
+    size_t rlen = strlen(root);
+    if (rlen == 0) return 0;
+    if (strncmp(resolved, root, rlen) != 0) return 0;
+    return resolved[rlen] == '/' && resolved[rlen + 1] != '\0';
+}
 #endif
+
+static int is_allowed_pkg_resolved(const char *resolved) {
+#ifdef HOST_SIM
+    return is_under_sim_root(resolved);
+#else
+    if (strncmp(resolved, "/data/", 6) == 0 && resolved[6] != '\0') return 1;
+    if (strncmp(resolved, "/user/data/", 11) == 0 && resolved[11] != '\0') return 1;
+    if (strncmp(resolved, "/mnt/usb", 8) == 0 &&
+        resolved[8] >= '0' && resolved[8] <= '7' &&
+        resolved[9] == '/' && resolved[10] != '\0') {
+        return 1;
+    }
+    return 0;
+#endif
+}
 
 static int is_pkg_file(const char *name) {
     size_t n = strlen(name);
@@ -165,7 +203,7 @@ void pkg_mgr_append_job_json(strbuf_t *sb) {
 static void *pkg_install_worker(void *arg) {
     (void)arg;
     while (1) {
-        char path[256];
+        char path[PKG_PATH_CAP];
         pthread_mutex_lock(&g_pkg_lock);
         if (g_q_count == 0) {
             g_worker_active = 0;
@@ -202,14 +240,14 @@ static void *pkg_install_worker(void *arg) {
             snprintf(msg, sizeof(msg), "Instalando PKG:\n%s", base ? base + 1 : path);
             orbis_notify(msg);
 
-            char install_path[512];
+            char install_path[PKG_PATH_CAP + 16];
             if (strncmp(path, "/data/", 6) == 0) {
                 snprintf(install_path, sizeof(install_path), "/user%s", path);
             } else {
                 snprintf(install_path, sizeof(install_path), "%s", path);
             }
 
-            rc = p_sceAppInstUtilAppInstallPkg ? p_sceAppInstUtilAppInstallPkg(install_path, NULL) : -1;
+            rc = sceAppInstUtilAppInstallPkg(install_path, NULL);
             if (rc == 0) {
                 orbis_log_add("PKG", "PKG instalado com sucesso: %s", install_path);
                 snprintf(msg, sizeof(msg), "PKG instalado:\n%s", base ? base + 1 : install_path);
@@ -227,7 +265,7 @@ static void *pkg_install_worker(void *arg) {
 
         if (should_del) {
 #ifdef HOST_SIM
-            if (strncmp(path, "./", 2) == 0 && unlink(path) == 0) {
+            if (is_under_sim_root(path) && unlink(path) == 0) {
                 orbis_log_add("PKG", "PKG removido apos instalacao: %s", path);
             }
 #else
@@ -282,14 +320,36 @@ int pkg_mgr_install_async(const char *path, const char *post_action) {
 #ifndef HOST_SIM
     if (path[0] != '/') return -1;
 #endif
-    if (access(path, R_OK) != 0) return -1;
+    char resolved[PATH_MAX];
+#ifdef HOST_SIM
+    const char *env_root = getenv("ORBIS_ROOT");
+    if (env_root && env_root[0] != '\0' && path[0] == '/') {
+        char candidate[PATH_MAX];
+        if (realpath(path, resolved) == NULL) {
+            int n = snprintf(candidate, sizeof(candidate), "%s%s", env_root, path);
+            if (n < 0 || (size_t)n >= sizeof(candidate) || realpath(candidate, resolved) == NULL) {
+                return -1;
+            }
+        }
+    } else if (realpath(path, resolved) == NULL) {
+        return -1;
+    }
+#else
+    if (realpath(path, resolved) == NULL) return -1;
+#endif
+    if (!is_allowed_pkg_resolved(resolved) || !is_pkg_file(resolved)) return -1;
+    if (strlen(resolved) >= PKG_PATH_CAP) return -1;
+
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    if (access(resolved, R_OK) != 0) return -1;
 
     pthread_mutex_lock(&g_pkg_lock);
     if (g_q_count >= MAX_PKG_QUEUE) {
         pthread_mutex_unlock(&g_pkg_lock);
         return -2;
     }
-    snprintf(g_pkg_queue[g_q_count], sizeof(g_pkg_queue[g_q_count]), "%s", path);
+    snprintf(g_pkg_queue[g_q_count], sizeof(g_pkg_queue[g_q_count]), "%s", resolved);
     g_q_count++;
     if (post_action && strcmp(post_action, "buzzer") == 0) {
         snprintf(g_job_post, sizeof(g_job_post), "buzzer");
@@ -302,17 +362,15 @@ int pkg_mgr_install_async(const char *path, const char *post_action) {
     pthread_mutex_unlock(&g_pkg_lock);
 
     if (need_start) {
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, pkg_install_worker, NULL) != 0) {
+        if (spawn_detached_thread(pkg_install_worker, NULL) != 0) {
             pthread_mutex_lock(&g_pkg_lock);
             g_worker_active = 0;
             snprintf(g_job_state, sizeof(g_job_state), "error");
             pthread_mutex_unlock(&g_pkg_lock);
             return -1;
         }
-        pthread_detach(tid);
     } else {
-        orbis_log_add("PKG", "PKG adicionado a fila: %s", path);
+        orbis_log_add("PKG", "PKG adicionado a fila: %s", resolved);
     }
     return 0;
 }
@@ -330,7 +388,7 @@ int pkg_mgr_uninstall(const char *title_id, int *err_code) {
         if (err_code) *err_code = init_rc;
         return -1;
     }
-    int rc = p_sceAppInstUtilAppUnInstall ? p_sceAppInstUtilAppUnInstall(title_id) : -1;
+    int rc = sceAppInstUtilAppUnInstall(title_id);
     if (err_code) *err_code = rc;
     if (rc != 0) {
         orbis_log_add("ERR", "Falha ao desinstalar %s: 0x%08x", title_id, rc);

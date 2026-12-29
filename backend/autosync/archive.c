@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -466,11 +467,17 @@ static int mkdir_p(const char *path) {
     char tmp[1024];
     int n = snprintf(tmp, sizeof(tmp), "%s", path);
     if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
+    size_t len = (size_t)n;
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
 
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            if (tmp[0] != '\0') {
+                if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+                struct stat st;
+                if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+            }
             *p = '/';
         }
     }
@@ -662,6 +669,8 @@ static int ensure_dir_nofollow(int root_fd, const char *norm_rel_path) {
     return rc;
 }
 
+static _Atomic uint64_t g_tmp_seq = 0;
+
 static int write_entry_stream_at(
     int root_fd,
     const char *norm_rel_path,
@@ -674,8 +683,9 @@ static int write_entry_stream_at(
     int parent_fd = open_parent_dir_nofollow(root_fd, norm_rel_path, &leaf);
     if (parent_fd < 0) return -1;
 
-    char tmp_name[280];
-    int tn = snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp", leaf);
+    char tmp_name[64];
+    unsigned long long seq = (unsigned long long)atomic_fetch_add(&g_tmp_seq, 1u);
+    int tn = snprintf(tmp_name, sizeof(tmp_name), ".tmp.%llu", seq);
     if (tn < 0 || (size_t)tn >= sizeof(tmp_name)) {
         close(parent_fd);
         return -1;

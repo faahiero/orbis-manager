@@ -49,6 +49,24 @@ body {
   font-size: 15px;
 }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.om-cell-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 
 .om-shell {
   display: flex;
@@ -173,8 +191,8 @@ body {
 /* Main */
 .om-main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .om-topbar {
-  height: 56px;
-  padding: 0 22px;
+  min-height: 56px;
+  padding: 8px 22px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   display: flex;
@@ -183,9 +201,9 @@ body {
   gap: 12px;
   flex-shrink: 0;
 }
-.om-breadcrumb { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
-.om-breadcrumb strong { color: var(--text); font-weight: 600; }
-.om-top-right { display: flex; align-items: center; gap: 8px; position: relative; }
+.om-breadcrumb { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; min-width: 0; }
+.om-breadcrumb strong { color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.om-top-right { display: flex; align-items: center; gap: 8px; position: relative; flex-wrap: wrap; justify-content: flex-end; }
 
 .om-search {
   width: 220px;
@@ -546,9 +564,16 @@ html[data-pmgr-theme="dark"] .om-pill.warn { color: var(--warn); border-color: r
   .om-console-card, .om-nav-section, .om-qr-box, .om-status-foot { display: none; }
   .om-nav-item { width: auto; white-space: nowrap; }
   .om-search { display: none; }
+  .om-topbar { padding: 8px 12px; gap: 8px; flex-wrap: wrap; }
+  .om-top-right { gap: 6px; }
+  .om-btn-cmd { display: none; }
+  .om-scroll { padding: 14px 12px; }
 }
 @media (max-width: 600px) {
   .om-as-grid { grid-template-columns: 1fr; }
+  .om-topbar { align-items: flex-start; }
+  .om-top-right { width: 100%; justify-content: flex-start; }
+  .om-dropdown { right: auto; left: 0; max-width: calc(100vw - 24px); }
 }
 
 button, input, select, textarea, table, th, td, label, a, svg text {

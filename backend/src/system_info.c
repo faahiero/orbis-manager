@@ -48,6 +48,48 @@ typedef struct app_info {
 
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
+static void *fetch_kinfo_procs(size_t *out_size) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    if (out_size) *out_size = 0;
+
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t buf_size = 0;
+        if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) {
+            return NULL;
+        }
+        size_t alloc_size = buf_size + (buf_size / 4) + 4096;
+        void *kbuf = malloc(alloc_size);
+        if (!kbuf) return NULL;
+        buf_size = alloc_size;
+        if (sysctl(mib, 4, kbuf, &buf_size, NULL, 0) == 0) {
+            if (out_size) *out_size = buf_size;
+            return kbuf;
+        }
+        int err = errno;
+        free(kbuf);
+        if (err != ENOMEM) return NULL;
+    }
+    return NULL;
+}
+
+static void select_active_title_from_kbuf(const void *kbuf, size_t buf_size, char *out, size_t out_len) {
+    snprintf(out, out_len, "Menu / XMB");
+    if (!kbuf || buf_size == 0 || out_len == 0) return;
+
+    for (size_t pos = 0; pos < buf_size; ) {
+        const struct kinfo_proc *ki = (const struct kinfo_proc *)((const char *)kbuf + pos);
+        if (ki->ki_structsize <= 0) break;
+        pos += (size_t)ki->ki_structsize;
+        app_info_t appinfo;
+        memset(&appinfo, 0, sizeof(appinfo));
+        if (sceKernelGetAppInfo(ki->ki_pid, &appinfo) == 0 &&
+            strncmp(appinfo.title_id, "CUSA", 4) == 0) {
+            snprintf(out, out_len, "%s", appinfo.title_id);
+            break;
+        }
+    }
+}
+
 typedef struct {
     int    pid;
     double mem_mb;
@@ -247,20 +289,9 @@ void sys_append_processes_json(strbuf_t *sb, char *active_title, size_t title_le
     }
     sb_appendf(sb, "]");
 #else
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t buf_size = 0;
-    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) {
-        sb_appendf(sb, "[]");
-        return;
-    }
-
-    void *kbuf = malloc(buf_size);
+    void *kbuf = fetch_kinfo_procs(&buf_size);
     if (!kbuf) {
-        sb_appendf(sb, "[]");
-        return;
-    }
-    if (sysctl(mib, 4, kbuf, &buf_size, NULL, 0) != 0) {
-        free(kbuf);
         sb_appendf(sb, "[]");
         return;
     }
@@ -272,6 +303,8 @@ void sys_append_processes_json(strbuf_t *sb, char *active_title, size_t title_le
         return;
     }
 
+    select_active_title_from_kbuf(kbuf, buf_size, active_title, title_len);
+
     int count = 0;
     for (size_t pos = 0; pos < buf_size; ) {
         struct kinfo_proc *ki = (struct kinfo_proc *)((char *)kbuf + pos);
@@ -281,11 +314,7 @@ void sys_append_processes_json(strbuf_t *sb, char *active_title, size_t title_le
 
         app_info_t appinfo;
         memset(&appinfo, 0, sizeof(appinfo));
-        if (sceKernelGetAppInfo(ki->ki_pid, &appinfo) == 0 && appinfo.title_id[0] != '\0') {
-            if (strncmp(appinfo.title_id, "CUSA", 4) == 0) {
-                snprintf(active_title, title_len, "%s", appinfo.title_id);
-            }
-        }
+        (void)sceKernelGetAppInfo(ki->ki_pid, &appinfo);
 
         double rss_mb = ((double)ki->ki_rssize * (double)PAGE_SIZE) / (1024.0 * 1024.0);
         if (used_mem_mb) *used_mem_mb += rss_mb;
@@ -485,7 +514,7 @@ void sys_append_saves_json(strbuf_t *sb) {
     int added = 0;
     struct dirent *u;
     while ((u = readdir(hd)) != NULL && added < MAX_SAVES) {
-        if (u->d_name[0] == '.') continue;
+        if (!is_valid_home_user_id(u->d_name)) continue;
         char sdir[256], uname[64];
         snprintf(sdir, sizeof(sdir), "/user/home/%s/savedata", u->d_name);
         DIR *sd = opendir(sdir);
@@ -529,25 +558,10 @@ void sys_get_active_title(char *out, size_t out_len) {
 #ifdef HOST_SIM
     (void)out_len;
 #else
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t buf_size = 0;
-    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) return;
-    void *kbuf = malloc(buf_size);
+    void *kbuf = fetch_kinfo_procs(&buf_size);
     if (!kbuf) return;
-    if (sysctl(mib, 4, kbuf, &buf_size, NULL, 0) == 0) {
-        for (size_t pos = 0; pos < buf_size; ) {
-            struct kinfo_proc *ki = (struct kinfo_proc *)((char *)kbuf + pos);
-            if (ki->ki_structsize <= 0) break;
-            pos += (size_t)ki->ki_structsize;
-            app_info_t appinfo;
-            memset(&appinfo, 0, sizeof(appinfo));
-            if (sceKernelGetAppInfo(ki->ki_pid, &appinfo) == 0 &&
-                strncmp(appinfo.title_id, "CUSA", 4) == 0) {
-                snprintf(out, out_len, "%s", appinfo.title_id);
-                break;
-            }
-        }
-    }
+    select_active_title_from_kbuf(kbuf, buf_size, out, out_len);
     free(kbuf);
 #endif
 }
@@ -561,14 +575,15 @@ typedef struct {
     uint32_t check_flag;
 } lnc_app_param_t;
 
-#include <dlfcn.h>
-
+extern int32_t sceUserServiceInitialize(const void *initParams);
 extern int32_t sceUserServiceGetForegroundUser(uint32_t *userId);
+extern int32_t sceLncUtilInitialize(void);
+extern int32_t sceLncUtilLaunchApp(const char *titleId, const char *args, lnc_app_param_t *param);
+extern int32_t sceLncUtilKillApp(uint32_t appId);
 
-static int (*p_sceLncUtilInitialize)(void) = NULL;
-static int (*p_sceLncUtilLaunchApp)(const char *titleId, const char *args, lnc_app_param_t *param) = NULL;
-static int (*p_sceLncUtilKillApp)(uint32_t appId) = NULL;
-static int (*p_sceUserServiceGetForegroundUser)(uint32_t *userId) = NULL;
+static int (*p_sceLncUtilLaunchApp)(const char *titleId, const char *args, lnc_app_param_t *param) = sceLncUtilLaunchApp;
+static int (*p_sceLncUtilKillApp)(uint32_t appId) = sceLncUtilKillApp;
+static int (*p_sceUserServiceGetForegroundUser)(uint32_t *userId) = sceUserServiceGetForegroundUser;
 
 static pthread_mutex_t g_svc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_lnc_init = 0;
@@ -576,14 +591,9 @@ static int g_lnc_init = 0;
 static void ensure_lnc_service(void) {
     pthread_mutex_lock(&g_svc_lock);
     if (!g_lnc_init) {
-        void *h = dlopen("/system/common/lib/libSceSystemService.sprx", RTLD_LAZY);
-        if (h) {
-            p_sceLncUtilInitialize = dlsym(h, "sceLncUtilInitialize");
-            p_sceLncUtilLaunchApp = dlsym(h, "sceLncUtilLaunchApp");
-            p_sceLncUtilKillApp = dlsym(h, "sceLncUtilKillApp");
-            if (p_sceLncUtilInitialize) p_sceLncUtilInitialize();
-        }
-        p_sceUserServiceGetForegroundUser = sceUserServiceGetForegroundUser;
+        (void)sceUserServiceInitialize(NULL);
+        int rc = sceLncUtilInitialize();
+        orbis_log_add("APP", "sceLncUtilInitialize() = 0x%08x", (unsigned int)rc);
         g_lnc_init = 1;
     }
     pthread_mutex_unlock(&g_svc_lock);
@@ -669,24 +679,20 @@ int sys_kill_app(const char *title_id, int *err_code) {
     orbis_log_add("APP", "Fechando app (simulado): %s", title_id);
     return 0;
 #else
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t buf_size = 0;
-    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) return -1;
-    void *kbuf = malloc(buf_size);
+    void *kbuf = fetch_kinfo_procs(&buf_size);
     if (!kbuf) return -1;
     uint32_t target_app_id = 0;
-    if (sysctl(mib, 4, kbuf, &buf_size, NULL, 0) == 0) {
-        for (size_t pos = 0; pos < buf_size; ) {
-            struct kinfo_proc *ki = (struct kinfo_proc *)((char *)kbuf + pos);
-            if (ki->ki_structsize <= 0) break;
-            pos += (size_t)ki->ki_structsize;
-            app_info_t appinfo;
-            memset(&appinfo, 0, sizeof(appinfo));
-            if (sceKernelGetAppInfo(ki->ki_pid, &appinfo) == 0 &&
-                strcmp(appinfo.title_id, title_id) == 0 && appinfo.app_id != 0) {
-                target_app_id = appinfo.app_id;
-                break;
-            }
+    for (size_t pos = 0; pos < buf_size; ) {
+        struct kinfo_proc *ki = (struct kinfo_proc *)((char *)kbuf + pos);
+        if (ki->ki_structsize <= 0) break;
+        pos += (size_t)ki->ki_structsize;
+        app_info_t appinfo;
+        memset(&appinfo, 0, sizeof(appinfo));
+        if (sceKernelGetAppInfo(ki->ki_pid, &appinfo) == 0 &&
+            strcmp(appinfo.title_id, title_id) == 0 && appinfo.app_id != 0) {
+            target_app_id = appinfo.app_id;
+            break;
         }
     }
     free(kbuf);
@@ -842,7 +848,7 @@ int sys_backup_save_title(const char *title_id) {
     int total = 0;
     struct dirent *u;
     while ((u = readdir(hd)) != NULL) {
-        if (u->d_name[0] == '.') continue;
+        if (!is_valid_home_user_id(u->d_name)) continue;
         char src[384], user_dst[384], dst[384];
         snprintf(src, sizeof(src), "/user/home/%s/savedata/%s", u->d_name, title_id);
         if (access(src, R_OK) != 0) continue;

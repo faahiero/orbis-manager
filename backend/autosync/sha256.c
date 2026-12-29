@@ -163,6 +163,14 @@ void autosync_sha256_update(AutoSyncSha256 *ctx, const uint8_t *data, size_t len
     }
 }
 
+static void secure_zero(void *p, size_t n) {
+    if (!p) return;
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) {
+        *vp++ = 0;
+    }
+}
+
 void autosync_sha256_final(AutoSyncSha256 *ctx, uint8_t out_digest[32]) {
     if (!ctx || !out_digest) return;
 
@@ -187,7 +195,7 @@ void autosync_sha256_final(AutoSyncSha256 *ctx, uint8_t out_digest[32]) {
     for (size_t j = 0; j < 8; j++) {
         store_be32(out_digest + (j * 4u), ctx->state[j]);
     }
-    memset(ctx, 0, sizeof(*ctx));
+    secure_zero(ctx, sizeof(*ctx));
 }
 
 void autosync_sha256_hex(const uint8_t digest[32], char out_hex[65]) {
@@ -238,7 +246,7 @@ int autosync_sha256_file(const char *path, char out_hex[65]) {
     close(fd);
 
     if (rc != 0) {
-        memset(&ctx, 0, sizeof(ctx));
+        secure_zero(&ctx, sizeof(ctx));
         return -1;
     }
 

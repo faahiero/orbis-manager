@@ -37,16 +37,21 @@ SRCS := \
 	backend/src/http_server.c
 
 SQLITE_SRC   := backend/vendor/sqlite3/sqlite3.c
-SQLITE_FLAGS := -O2 -w -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED \
-                -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+SQLITE_FLAGS := -Os -ffunction-sections -fdata-sections -w \
+                -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED \
                 -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_TRACE \
+                -DSQLITE_OMIT_DECLTYPE -DSQLITE_OMIT_EXPLAIN \
+                -DSQLITE_OMIT_AUTHORIZATION -DSQLITE_OMIT_BLOB_LITERAL \
+                -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_AUTOVACUUM \
+                -DSQLITE_OMIT_INCRBLOB -DSQLITE_DQS=0 \
+                -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 \
                 -Wno-unused-command-line-argument
 
 SQLITE_PS4_OBJ  := backend/vendor/sqlite3/sqlite3-ps4.o
 SQLITE_HOST_OBJ := backend/vendor/sqlite3/sqlite3-host.o
 
 CFLAGS       += -Wall -Werror -O2 -g -pthread -Ibackend/include -Wno-unused-command-line-argument
-ELF_LDFLAGS  := -lSceUserService
+ELF_LDFLAGS  := -lSceUserService -lSceSystemService -lSceSysmodule -lSceAppInstUtil -Wl,--gc-sections
 HOST_LDFLAGS := -pthread
 
 .PHONY: all assets host clean test check-ps4-sdk
@@ -68,10 +73,10 @@ backend/include/assets.h: $(FRONTEND_SRCS)
 	cd frontend && npm run build
 	python3 scripts/embed_assets.py frontend/dist backend/include/assets.h
 
-$(SQLITE_PS4_OBJ): $(SQLITE_SRC)
+$(SQLITE_PS4_OBJ): $(SQLITE_SRC) Makefile
 	$(CC) $(SQLITE_FLAGS) -c $< -o $@
 
-$(SQLITE_HOST_OBJ): $(SQLITE_SRC)
+$(SQLITE_HOST_OBJ): $(SQLITE_SRC) Makefile
 	$(HOST_CC) $(SQLITE_FLAGS) -c $< -o $@
 
 $(ELF): check-ps4-sdk $(SRCS) $(SQLITE_PS4_OBJ) backend/include/assets.h

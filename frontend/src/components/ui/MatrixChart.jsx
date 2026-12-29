@@ -1,4 +1,6 @@
-export function MatrixChart({ history }) {
+import { memo } from 'react';
+
+export const MatrixChart = memo(function MatrixChart({ history }) {
   const cols = 24;
   const rows = 10;
   const padded = Array.from({ length: cols }, (_, i) => {
@@ -21,6 +23,6 @@ export function MatrixChart({ history }) {
       })}
     </div>
   );
-}
+});
 
 export default MatrixChart;

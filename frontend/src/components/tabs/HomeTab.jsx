@@ -1,5 +1,5 @@
 import { MatrixChart } from '../ui/MatrixChart';
-import { fmtTime, fmtSize } from '../../utils/format';
+import { fmtTime } from '../../utils/format';
 
 export function HomeTab({
   status,
@@ -17,7 +17,7 @@ export function HomeTab({
   onLaunchApp,
   onKillApp,
   onUninstallApp,
-  onRefresh,
+  onEjectUsb,
 }) {
   return (
     <>
@@ -158,8 +158,8 @@ export function HomeTab({
               <table className="om-table">
                 <thead><tr><th>Título</th><th>Title ID</th><th>Versão</th><th>Ações</th></tr></thead>
                 <tbody>
-                  {filteredApps.map((a, i) => (
-                    <tr key={i}>
+                  {filteredApps.map((a) => (
+                    <tr key={a.title_id || a.title}>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <img
@@ -173,10 +173,12 @@ export function HomeTab({
                       </td>
                       <td className="mono">{a.title_id}</td>
                       <td className="mono">v{a.version}</td>
-                      <td style={{ display: 'flex', gap: 6 }}>
-                        <button className="om-btn" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onLaunchApp(a.title_id)}>Abrir</button>
-                        <button className="om-btn" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onKillApp(a.title_id)}>Fechar</button>
-                        <button className="om-btn danger" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onUninstallApp(a.title_id, a.title)}>Desinstalar</button>
+                      <td>
+                        <div className="om-cell-actions">
+                          <button type="button" className="om-btn" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onLaunchApp(a.title_id)}>Abrir</button>
+                          <button type="button" className="om-btn" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onKillApp(a.title_id)}>Fechar</button>
+                          <button type="button" className="om-btn danger" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => onUninstallApp(a.title_id, a.title)}>Desinstalar</button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -190,14 +192,14 @@ export function HomeTab({
           <div className="om-card-head">
             <span className="om-card-label">Armazenamento ({(status?.disks || []).length})</span>
           </div>
-          {(status?.disks || []).map((d, i) => (
-            <div key={i} style={{ marginBottom: 14 }}>
+          {(status?.disks || []).map((d) => (
+            <div key={d.mount} style={{ marginBottom: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
                 <span><strong>{d.mount}</strong> <span style={{ color: 'var(--muted)' }}>({d.fs})</span></span>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <span className="mono" style={{ color: 'var(--muted)' }}>{d.free_gb.toFixed(1)} GB livres</span>
                   {d.mount.startsWith('/mnt/usb') && (
-                    <button className="om-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => onEjectUsb(d.mount)}>Ejetar</button>
+                    <button type="button" className="om-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => onEjectUsb(d.mount)}>Ejetar</button>
                   )}
                 </div>
               </div>

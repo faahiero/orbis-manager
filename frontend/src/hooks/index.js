@@ -47,6 +47,12 @@ export function useToast() {
     timerRef.current = setTimeout(() => setToast(''), 2800);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
   return { toast, showToast };
 }
 

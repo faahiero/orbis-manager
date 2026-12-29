@@ -120,6 +120,7 @@ export function SavesTab({
   const [meta, setMeta] = useState({ last_sync_ts: null, last_error: '', last_status: '' });
 
   // Card 2: Local backup busy state, slot choice & last result keyed by "user:title_id"
+  const [hideSystemDirs, setHideSystemDirs] = useState(true);
   const [backupBusyKey, setBackupBusyKey] = useState('');
   const [backupResults, setBackupResults] = useState({});
   const [selectedSlots, setSelectedSlots] = useState({});
@@ -153,6 +154,14 @@ export function SavesTab({
   const remoteReqRef = useRef(0);
   const healthReqRef = useRef(0);
   const userSelectionManualRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const localUsers = useMemo(() => {
     const seen = new Set();
@@ -214,10 +223,11 @@ export function SavesTab({
   }, [applyConfigMeta]);
 
   const fetchConfig = useCallback(async (silent = true, metaOnly = false) => {
-    if (!silent) setCfgLoading(true);
+    if (!silent && mountedRef.current) setCfgLoading(true);
     try {
       const r = await fetch('/api/autosync/config', { cache: 'no-store' });
       const d = await parseJsonSafe(r);
+      if (!mountedRef.current) return;
       if (r.ok && d.ok !== false) {
         if (metaOnly) applyConfigMeta(d);
         else applyConfig(d);
@@ -225,20 +235,22 @@ export function SavesTab({
         notify(d.error || 'Falha ao carregar configuração Auto-Sync');
       }
     } catch {
-      if (!silent) notify('Erro de rede ao carregar configuração Auto-Sync');
+      if (mountedRef.current && !silent) notify('Erro de rede ao carregar configuração Auto-Sync');
     } finally {
-      if (!silent) setCfgLoading(false);
+      if (mountedRef.current && !silent) setCfgLoading(false);
     }
   }, [applyConfig, applyConfigMeta, notify]);
 
   const fetchRemote = useCallback(async (silent = false) => {
     const reqId = ++remoteReqRef.current;
-    setRemoteLoading(true);
-    setRemoteError('');
+    if (mountedRef.current) {
+      setRemoteLoading(true);
+      setRemoteError('');
+    }
     try {
       const r = await fetch('/api/autosync/remote', { cache: 'no-store' });
       const d = await parseJsonSafe(r);
-      if (reqId !== remoteReqRef.current) return;
+      if (!mountedRef.current || reqId !== remoteReqRef.current) return;
       if (r.ok && d.ok) {
         const titles = Array.isArray(d.saves?.titles) ? d.saves.titles : (Array.isArray(d.saves) ? d.saves : []);
         setRemoteSaves(titles);
@@ -250,13 +262,13 @@ export function SavesTab({
         if (!silent) notify(msg);
       }
     } catch {
-      if (reqId !== remoteReqRef.current) return;
+      if (!mountedRef.current || reqId !== remoteReqRef.current) return;
       const msg = 'Servidor Auto-Sync inacessível ou offline';
       setRemoteError(msg);
       setRemoteLoaded(true);
       if (!silent) notify(msg);
     } finally {
-      if (reqId === remoteReqRef.current) {
+      if (mountedRef.current && reqId === remoteReqRef.current) {
         setRemoteLoading(false);
       }
     }
@@ -274,7 +286,7 @@ export function SavesTab({
     try {
       const r = await fetch('/api/autosync/health', { cache: 'no-store' });
       const d = await parseJsonSafe(r);
-      if (reqId !== healthReqRef.current) return;
+      if (!mountedRef.current || reqId !== healthReqRef.current) return;
       if (typeof d.pfs_native === 'boolean') {
         setPfsNative(d.pfs_native);
       }
@@ -293,12 +305,12 @@ export function SavesTab({
         notify(`Auto-Sync offline: ${err}`);
       }
     } catch {
-      if (reqId !== healthReqRef.current) return;
+      if (!mountedRef.current || reqId !== healthReqRef.current) return;
       setHealthState('offline');
       setHealthDetail('Falha de rede ao testar conexão');
       notify('Falha de rede ao testar conexão com Auto-Sync');
     } finally {
-      if (reqId === healthReqRef.current) {
+      if (mountedRef.current && reqId === healthReqRef.current) {
         setHealthTesting(false);
       }
     }
@@ -355,6 +367,7 @@ export function SavesTab({
         }),
       });
       const d = await parseJsonSafe(r);
+      if (!mountedRef.current) return;
       if (r.ok && d.ok) {
         applyConfig(d);
         setApiToken('');
@@ -366,17 +379,18 @@ export function SavesTab({
         notify(d.error || 'Erro ao salvar configuração');
       }
     } catch {
-      notify('Erro de rede ao salvar configuração');
+      if (mountedRef.current) notify('Erro de rede ao salvar configuração');
     } finally {
-      setCfgSaving(false);
+      if (mountedRef.current) setCfgSaving(false);
     }
   };
 
-  const handleBackupLan = async (saveRow, explicitDirName = '') => {
+  const handleBackupLan = async (saveRow, explicitDirName = '', { keepBusy = false, refreshAfter = true } = {}) => {
     const key = `${saveRow.user}:${saveRow.title_id}`;
     const slots = Array.isArray(saveRow.slots) ? saveRow.slots : [];
     const chosenSlot = explicitDirName || selectedSlots[key] || (slots.length > 0 ? slots[0] : '');
-    setBackupBusyKey(key);
+    if (!keepBusy) setBackupBusyKey(key);
+    let result = { ok: false, fatal: false };
     try {
       const r = await fetch('/api/autosync/backup', {
         method: 'POST',
@@ -389,8 +403,10 @@ export function SavesTab({
         }),
       });
       const d = await parseJsonSafe(r);
-      if (r.status === 409 && d.code === -3) {
+      if (!mountedRef.current) return { ok: false, fatal: true };
+      if (r.status === 409) {
         notify(d.error || `Jogo ${saveRow.title_id} em execução! Feche o jogo antes de fazer backup.`);
+        result = { ok: false, fatal: true };
       } else if (r.ok && d.ok) {
         const st = String(d.status || '').toLowerCase();
         const isUnchanged = st.includes('unchanged') || st.includes('noop') || st.includes('skip') || st.includes('sem');
@@ -406,16 +422,22 @@ export function SavesTab({
           const sz = typeof d.bytes === 'number' ? ` (${safeFmtSize(d.bytes)})` : '';
           notify(`Backup enviado: ${saveRow.title || saveRow.title_id}${slotSuffix}${sz} • ${modeTag}`);
         }
-        fetchRemote(true);
+        if (refreshAfter) fetchRemote(true);
+        result = { ok: true, fatal: false };
       } else {
         notify(d.error || `Falha no backup LAN de ${saveRow.title_id}`);
+        result = { ok: false, fatal: false };
       }
     } catch {
-      notify('Erro de rede ao enviar backup LAN');
+      if (mountedRef.current) notify('Erro de rede ao enviar backup LAN');
+      result = { ok: false, fatal: true };
     } finally {
-      setBackupBusyKey('');
-      fetchConfig(true, true);
+      if (mountedRef.current && !keepBusy) {
+        setBackupBusyKey('');
+        fetchConfig(true, true);
+      }
     }
+    return result;
   };
 
   const handleBackupAllSlots = async (saveRow) => {
@@ -424,9 +446,23 @@ export function SavesTab({
       await handleBackupLan(saveRow);
       return;
     }
-    for (const slot of slots) {
-      // eslint-disable-next-line no-await-in-loop
-      await handleBackupLan(saveRow, slot);
+    const key = `${saveRow.user}:${saveRow.title_id}`;
+    setBackupBusyKey(key);
+    let anyOk = false;
+    try {
+      for (const slot of slots) {
+        if (!mountedRef.current) break;
+        // eslint-disable-next-line no-await-in-loop
+        const res = await handleBackupLan(saveRow, slot, { keepBusy: true, refreshAfter: false });
+        if (res.ok) anyOk = true;
+        if (res.fatal) break;
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBackupBusyKey('');
+        if (anyOk) fetchRemote(true);
+        fetchConfig(true, true);
+      }
     }
   };
 
@@ -456,7 +492,7 @@ export function SavesTab({
         { cache: 'no-store' }
       );
       const d = await parseJsonSafe(r);
-      if (reqId !== versionsReqRef.current) return;
+      if (!mountedRef.current || reqId !== versionsReqRef.current) return;
 
       if (r.ok && d.ok) {
         const list = Array.isArray(d.data?.versions) ? d.data.versions : [];
@@ -474,10 +510,10 @@ export function SavesTab({
         setVersionsError(d.error || 'Erro ao carregar versões remotas');
       }
     } catch {
-      if (reqId !== versionsReqRef.current) return;
+      if (!mountedRef.current || reqId !== versionsReqRef.current) return;
       setVersionsError('Erro de rede ao carregar versões');
     } finally {
-      if (reqId === versionsReqRef.current) {
+      if (mountedRef.current && reqId === versionsReqRef.current) {
         setVersionsLoading(false);
       }
     }
@@ -508,6 +544,7 @@ export function SavesTab({
         }),
       });
       const d = await parseJsonSafe(r);
+      if (!mountedRef.current) return;
       if (r.ok && d.ok) {
         notify(
           prompt.version
@@ -516,15 +553,18 @@ export function SavesTab({
         );
         setDeletePrompt(null);
         await fetchRemote(true);
+        if (!mountedRef.current) return;
         if (!prompt.version && selectedGame?.title_id === prompt.title_id) {
           setSelectedGame(null);
           setVersionsList([]);
           setSelectedVersion('');
+          setTargetDirName('');
           setOverwritePrompt(null);
         } else if (prompt.version && selectedGame?.title_id === prompt.title_id) {
-          const remaining = versionsList.filter((v) => v.id !== prompt.version);
+          const remaining = versionsList.filter((v) => formatVersionId(v) !== prompt.version);
           setVersionsList(remaining);
-          setSelectedVersion(remaining[0]?.id || '');
+          setSelectedVersion(formatVersionId(remaining[0]) || '');
+          setTargetDirName(remaining[0]?.dir_name || '');
           if (remaining.length === 0) {
             setSelectedGame(null);
             setOverwritePrompt(null);
@@ -534,9 +574,9 @@ export function SavesTab({
         notify(d.error || 'Erro ao excluir backup remoto');
       }
     } catch {
-      notify('Erro de rede ao excluir backup remoto');
+      if (mountedRef.current) notify('Erro de rede ao excluir backup remoto');
     } finally {
-      setDeleting(false);
+      if (mountedRef.current) setDeleting(false);
     }
   };
 
@@ -560,6 +600,10 @@ export function SavesTab({
     }
     if (!effectiveUser) {
       setRestoreError('Informe o usuário local de destino.');
+      return;
+    }
+    if (targetUserMode === '__custom__' && !/^[0-9a-fA-F]{1,16}$/.test(effectiveUser)) {
+      setRestoreError('ID de usuário inválido. Use apenas caracteres hexadecimais (1–16).');
       return;
     }
     if (dirName && !/^[a-zA-Z0-9_-]{1,31}$/.test(dirName)) {
@@ -591,7 +635,7 @@ export function SavesTab({
         }),
       });
       const d = await parseJsonSafe(r);
-      if (reqId !== restoreReqRef.current) return;
+      if (!mountedRef.current || reqId !== restoreReqRef.current) return;
 
       if (r.status === 409 && d.code === -2) {
         setOverwritePrompt({
@@ -631,12 +675,12 @@ export function SavesTab({
         notify(msg);
       }
     } catch {
-      if (reqId !== restoreReqRef.current) return;
+      if (!mountedRef.current || reqId !== restoreReqRef.current) return;
       const msg = 'Erro de rede ao restaurar save';
       setRestoreError(msg);
       notify(msg);
     } finally {
-      if (reqId === restoreReqRef.current) {
+      if (mountedRef.current && reqId === restoreReqRef.current) {
         setRestoring(false);
       }
     }
@@ -654,6 +698,10 @@ export function SavesTab({
         : 'var(--dim)';
 
   const effectiveTargetVersion = versionsList.find((v) => formatVersionId(v) === selectedVersion);
+  const allLocalSaves = lib?.saves || [];
+  const visibleSaves = hideSystemDirs
+    ? allLocalSaves.filter((s) => !isSystemSaveDir(s.title_id))
+    : allLocalSaves;
 
   return (
     <>
@@ -862,16 +910,31 @@ export function SavesTab({
       <div className="om-card">
         <div className="om-card-head">
           <span className="om-card-label">Save Data Local (/user/home/*/savedata)</span>
-          <button
-            className={`om-btn ${status?.auto_backup_saves ? 'primary' : ''}`}
-            onClick={onAutoBackupToggle}
-          >
-            Backup automático ao fechar jogo: {status?.auto_backup_saves ? 'ON' : 'OFF'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <label className="om-as-check">
+              <input
+                type="checkbox"
+                checked={hideSystemDirs}
+                onChange={(e) => setHideSystemDirs(e.target.checked)}
+              />
+              <span>Ocultar pastas de sistema (sce_*)</span>
+            </label>
+            <button
+              type="button"
+              className={`om-btn ${status?.auto_backup_saves ? 'primary' : ''}`}
+              onClick={onAutoBackupToggle}
+            >
+              Backup automático ao fechar jogo: {status?.auto_backup_saves ? 'ON' : 'OFF'}
+            </button>
+          </div>
         </div>
 
-        {(lib?.saves || []).length === 0 ? (
-          <div style={{ color: 'var(--muted)' }}>Nenhum save encontrado</div>
+        {visibleSaves.length === 0 ? (
+          <div style={{ color: 'var(--muted)' }}>
+            {allLocalSaves.length > 0 && hideSystemDirs
+              ? 'Apenas pastas de sistema (sce_*) encontradas. Desmarque o filtro acima para exibi-las.'
+              : 'Nenhum save encontrado'}
+          </div>
         ) : (
           <div className="om-table-wrap">
             <table className="om-table">
@@ -884,14 +947,14 @@ export function SavesTab({
                 </tr>
               </thead>
               <tbody>
-                {lib.saves.map((s, i) => {
+                {visibleSaves.map((s) => {
                   const sysDir = isSystemSaveDir(s.title_id);
                   const rowKey = `${s.user}:${s.title_id}`;
                   const isBusy = backupBusyKey === rowKey;
                   const slots = Array.isArray(s.slots) ? s.slots : [];
                   const activeSlot = selectedSlots[rowKey] || (slots.length > 0 ? slots[0] : '');
                   return (
-                    <tr key={`${rowKey}:${i}`}>
+                    <tr key={rowKey}>
                       <td>
                         <strong>{s.user_name || s.user}</strong>{' '}
                         <span style={{ color: 'var(--muted)' }} className="mono">({s.user})</span>

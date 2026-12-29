@@ -15,6 +15,11 @@ static void write_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static void write_le64(uint8_t *p, uint64_t v) {
+    write_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    write_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
+}
+
 static void hmac_sha256(const uint8_t *key, size_t key_len,
                         const uint8_t *msg, size_t msg_len,
                         uint8_t out[32]) {
@@ -52,6 +57,7 @@ static void hmac_sha256(const uint8_t *key, size_t key_len,
 #define SFO_ENTRY_SIZE  16u
 #define SFO_FMT_BINARY  0x0004u
 #define SFO_FMT_UTF8    0x0204u
+#define SFO_FMT_UINT32  0x0404u
 
 static uint16_t read_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -220,6 +226,7 @@ int autosync_sfo_parse(const uint8_t *buf, size_t size, AutoSyncSfoInfo *out) {
     bool seen_detail = false;
     bool seen_savedata_dir = false;
     bool seen_savedata_blocks = false;
+    bool seen_savedata_list_param = false;
     bool seen_app_ver = false;
     bool seen_category = false;
     bool seen_account_id = false;
@@ -268,14 +275,24 @@ int autosync_sfo_parse(const uint8_t *buf, size_t size, AutoSyncSfoInfo *out) {
         } else if (strcmp(ev.key, "SAVEDATA_BLOCKS") == 0) {
             if (seen_savedata_blocks) return -1;
             seen_savedata_blocks = true;
-            if (ev.data_len == 8) {
-                uint64_t lo = (uint64_t)read_le32(val);
-                uint64_t hi = (uint64_t)read_le32(val + 4);
-                out->savedata_blocks = lo | (hi << 32);
-                out->has_savedata_blocks = true;
-            } else if (ev.data_len == 4) {
-                out->savedata_blocks = (uint64_t)read_le32(val);
-                out->has_savedata_blocks = true;
+            if (ev.data_fmt == SFO_FMT_BINARY || ev.data_fmt == SFO_FMT_UINT32) {
+                if (ev.data_len == 8) {
+                    uint64_t lo = (uint64_t)read_le32(val);
+                    uint64_t hi = (uint64_t)read_le32(val + 4);
+                    out->savedata_blocks = lo | (hi << 32);
+                    out->has_savedata_blocks = true;
+                } else if (ev.data_len == 4) {
+                    out->savedata_blocks = (uint64_t)read_le32(val);
+                    out->has_savedata_blocks = true;
+                }
+            }
+        } else if (strcmp(ev.key, "SAVEDATA_LIST_PARAM") == 0) {
+            if (seen_savedata_list_param) return -1;
+            seen_savedata_list_param = true;
+            if ((ev.data_fmt == SFO_FMT_BINARY || ev.data_fmt == SFO_FMT_UINT32) &&
+                ev.data_len == 4) {
+                out->savedata_list_param = read_le32(val);
+                out->has_savedata_list_param = true;
             }
         } else if (strcmp(ev.key, "APP_VER") == 0) {
             if (seen_app_ver) return -1;
@@ -296,6 +313,30 @@ int autosync_sfo_parse(const uint8_t *buf, size_t size, AutoSyncSfoInfo *out) {
                 autosync_aid_le_to_hex(val, out->account_id_hex);
                 out->has_account_id = true;
             }
+        }
+    }
+    return 0;
+}
+
+static int entry_overlaps_any(
+    const uint8_t *buf,
+    size_t size,
+    uint32_t key_start,
+    uint32_t data_start,
+    uint32_t entries,
+    uint32_t target_idx,
+    size_t target_off,
+    size_t target_len
+) {
+    if (target_len > size - target_off) return 1;
+    size_t target_end = target_off + target_len;
+    for (uint32_t i = 0; i < entries; i++) {
+        if (i == target_idx) continue;
+        SfoEntryView ev;
+        if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return 1;
+        size_t other_end = ev.abs_off + (size_t)ev.data_max;
+        if (target_off < other_end && ev.abs_off < target_end) {
+            return 1;
         }
     }
     return 0;
@@ -329,15 +370,8 @@ int autosync_sfo_patch_account_id(uint8_t *buf, size_t size, const char *account
 
     if (!found) return -1;
 
-    size_t target_end = target_off + 8u;
-    for (uint32_t i = 0; i < entries; i++) {
-        if (i == target_idx) continue;
-        SfoEntryView ev;
-        if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return -1;
-        size_t other_end = ev.abs_off + (size_t)ev.data_max;
-        if (target_off < other_end && ev.abs_off < target_end) {
-            return -1; /* região ACCOUNT_ID sobrepõe outra entrada */
-        }
+    if (entry_overlaps_any(buf, size, key_start, data_start, entries, target_idx, target_off, 8u)) {
+        return -1; /* região ACCOUNT_ID sobrepõe outra entrada */
     }
 
     memcpy(buf + target_off, new_aid_le, 8u);
@@ -349,17 +383,30 @@ static int find_params_entry(const uint8_t *buf, size_t size, size_t *out_off, u
     if (validate_header(buf, size, &key_start, &data_start, &entries) != 0) {
         return -1;
     }
+    bool found = false;
+    uint32_t target_idx = 0;
+    SfoEntryView target_ev;
+    memset(&target_ev, 0, sizeof(target_ev));
+
     for (uint32_t i = 0; i < entries; i++) {
         SfoEntryView ev;
         if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return -1;
-        if (strcmp(ev.key, "PARAMS") == 0) {
-            if (ev.data_len < 0x74u) return 1;
-            *out_off = ev.abs_off;
-            *out_len = ev.data_len;
-            return 0;
-        }
+        if (strcmp(ev.key, "PARAMS") != 0) continue;
+        if (found) return -1; /* duplicate PARAMS */
+        if (ev.data_fmt != SFO_FMT_BINARY) return -1;
+        if (ev.data_len < 0x74u || ev.data_max < 0x74u) return 1;
+        found = true;
+        target_idx = i;
+        target_ev = ev;
     }
-    return 1;
+    if (!found) return 1;
+    if (entry_overlaps_any(buf, size, key_start, data_start, entries,
+                           target_idx, target_ev.abs_off, (size_t)target_ev.data_max)) {
+        return -1;
+    }
+    *out_off = target_ev.abs_off;
+    *out_len = target_ev.data_len;
+    return 0;
 }
 
 int autosync_sfo_patch_params_user_id(uint8_t *buf, size_t size, uint32_t user_id) {
@@ -385,6 +432,89 @@ int autosync_sfo_patch_params_psid(uint8_t *buf, size_t size, const uint8_t psid
     uint8_t digest[32];
     hmac_sha256(SFO_PSID_HMAC_KEY, sizeof(SFO_PSID_HMAC_KEY), psid, 16u, digest);
     memcpy(buf + off + 0x08, digest, 32u);
+    return 0;
+}
+
+int autosync_sfo_patch_savedata_dir(uint8_t *buf, size_t size, const char *dir_name) {
+    if (!dir_name || dir_name[0] == '\0') return -1;
+    size_t dlen = strlen(dir_name);
+    if (dlen > 31u) return -1;
+    for (size_t i = 0; i < dlen; i++) {
+        unsigned char c = (unsigned char)dir_name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return -1;
+        }
+    }
+
+    uint32_t key_start = 0, data_start = 0, entries = 0;
+    if (validate_header(buf, size, &key_start, &data_start, &entries) != 0) {
+        return -1;
+    }
+
+    bool found = false;
+    uint32_t target_idx = 0;
+    SfoEntryView target_ev;
+    memset(&target_ev, 0, sizeof(target_ev));
+
+    for (uint32_t i = 0; i < entries; i++) {
+        SfoEntryView ev;
+        if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return -1;
+        if (strcmp(ev.key, "SAVEDATA_DIRECTORY") != 0) continue;
+        if (found) return -1;
+        if (ev.data_fmt != SFO_FMT_UTF8) return -1;
+        found = true;
+        target_idx = i;
+        target_ev = ev;
+    }
+    if (!found) return 1;
+    if (dlen + 1u > (size_t)target_ev.data_max) return -1;
+    if (entry_overlaps_any(buf, size, key_start, data_start, entries,
+                           target_idx, target_ev.abs_off, (size_t)target_ev.data_max)) {
+        return -1;
+    }
+
+    memset(buf + target_ev.abs_off, 0, (size_t)target_ev.data_max);
+    memcpy(buf + target_ev.abs_off, dir_name, dlen);
+    uint8_t *e = buf + SFO_HEADER_SIZE + (size_t)target_idx * SFO_ENTRY_SIZE;
+    write_le32(e + 0x04, (uint32_t)(dlen + 1u));
+    return 0;
+}
+
+int autosync_sfo_patch_savedata_blocks(uint8_t *buf, size_t size, uint64_t blocks) {
+    uint32_t key_start = 0, data_start = 0, entries = 0;
+    if (validate_header(buf, size, &key_start, &data_start, &entries) != 0) {
+        return -1;
+    }
+
+    bool found = false;
+    uint32_t target_idx = 0;
+    SfoEntryView target_ev;
+    memset(&target_ev, 0, sizeof(target_ev));
+
+    for (uint32_t i = 0; i < entries; i++) {
+        SfoEntryView ev;
+        if (decode_entry(buf, size, key_start, data_start, i, &ev) != 0) return -1;
+        if (strcmp(ev.key, "SAVEDATA_BLOCKS") != 0) continue;
+        if (found) return -1;
+        if (ev.data_fmt != SFO_FMT_BINARY && ev.data_fmt != SFO_FMT_UINT32) return -1;
+        found = true;
+        target_idx = i;
+        target_ev = ev;
+    }
+    if (!found) return 1;
+    if (target_ev.data_len != 8u && target_ev.data_len != 4u) return -1;
+    if (entry_overlaps_any(buf, size, key_start, data_start, entries,
+                           target_idx, target_ev.abs_off, (size_t)target_ev.data_max)) {
+        return -1;
+    }
+
+    if (target_ev.data_len == 8u) {
+        write_le64(buf + target_ev.abs_off, blocks);
+    } else {
+        if (blocks > 0xFFFFFFFFULL) return -1;
+        write_le32(buf + target_ev.abs_off, (uint32_t)blocks);
+    }
     return 0;
 }
 

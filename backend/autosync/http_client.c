@@ -467,6 +467,17 @@ static int parse_http_status_line(const char *hdr_buf, const char *hdr_end) {
     return code;
 }
 
+static const char *find_header_end(const char *buf, size_t len) {
+    if (!buf || len < 4) return NULL;
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
 static int read_http_response_headers(
     int sock,
     char *hdr_buf,
@@ -487,8 +498,16 @@ static int read_http_response_headers(
         if (n <= 0) break;
         total += (size_t)n;
         hdr_buf[total] = '\0';
-        sep = strstr(hdr_buf, "\r\n\r\n");
-        if (sep) break;
+        sep = find_header_end(hdr_buf, total);
+        if (sep) {
+            if (memchr(hdr_buf, '\0', (size_t)(sep - hdr_buf)) != NULL) {
+                return -1;
+            }
+            break;
+        }
+        if (memchr(hdr_buf, '\0', total) != NULL) {
+            return -1;
+        }
     }
     if (total == 0 || !sep) return -1;
 

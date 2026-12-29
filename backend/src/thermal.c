@@ -6,6 +6,7 @@
 
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -21,15 +22,51 @@
 #define ALERT_COOLDOWN  60
 #define HIST_LEN        60
 #define MAX_FAN_RULES   32
+#define THREAD_STACK_SZ (512 * 1024)
 
 #ifdef HOST_SIM
-#define FAN_RULES_FILE  "./fan_rules.txt"
-#define AUTOBACKUP_FILE "./autobackup.txt"
+#define FAN_RULES_FILE   "./fan_rules.txt"
+#define AUTOBACKUP_FILE  "./autobackup.txt"
+#define FAN_PROFILE_FILE "./fan_profile.txt"
 #else
-#define FAN_RULES_DIR   "/data/orbismgr"
-#define FAN_RULES_FILE  "/data/orbismgr/fan_rules.txt"
-#define AUTOBACKUP_FILE "/data/orbismgr/autobackup.txt"
+#define FAN_RULES_DIR    "/data/orbismgr"
+#define FAN_RULES_FILE   "/data/orbismgr/fan_rules.txt"
+#define AUTOBACKUP_FILE  "/data/orbismgr/autobackup.txt"
+#define FAN_PROFILE_FILE "/data/orbismgr/fan_profile.txt"
 #endif
+
+static int spawn_detached_thread(void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    pthread_attr_setstacksize(&attr, THREAD_STACK_SZ);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+#ifndef HOST_SIM
+    mkdir(FAN_RULES_DIR, 0755);
+#endif
+    char tmp[256];
+    int n = snprintf(tmp, sizeof(tmp), "%s.orbistmp", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
+
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return -1;
+
+    int err = 0;
+    if (len > 0 && fwrite(data, 1, len, fp) != len) err = 1;
+    if (fflush(fp) != 0) err = 1;
+    if (fclose(fp) != 0) err = 1;
+    if (err || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
 
 typedef struct {
     char title_id[16];
@@ -42,6 +79,7 @@ static char       g_last_auto_title[32] = "";
 static int        g_auto_applied = 0;
 static int        g_auto_backup_saves = 0;
 
+static pthread_mutex_t g_fan_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_backup_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_backup_busy = 0;
 
@@ -51,6 +89,8 @@ static fan_mode_t      g_mode = FAN_STOCK;
 static uint32_t        g_target = 79;
 static uint32_t        g_alert = 80;
 static uint32_t        g_last_applied = 0;
+static int             g_fan_fail_count = 0;
+static time_t          g_fan_next_retry = 0;
 static uint32_t        g_current = 0;
 static time_t          g_last_alert = 0;
 static uint32_t        g_hist[HIST_LEN];
@@ -70,7 +110,9 @@ static int apply_fan_threshold(uint32_t temp_c) {
                       FAN_MIN_TEMP, FAN_MAX_TEMP, temp_c);
         return -1;
     }
+    pthread_mutex_lock(&g_fan_io_lock);
     orbis_log_add("FAN", "Alvo PS4 Slim aplicado: %u C (simulado)", temp_c);
+    pthread_mutex_unlock(&g_fan_io_lock);
     return 0;
 }
 #else
@@ -86,12 +128,15 @@ static int apply_fan_threshold(uint32_t temp_c) {
                       FAN_MIN_TEMP, FAN_MAX_TEMP, temp_c);
         return -1;
     }
+    pthread_mutex_lock(&g_fan_io_lock);
     int fd = open("/dev/icc_fan", O_RDWR);
     if (fd < 0) {
         fd = open("/dev/icc_fan", O_RDONLY);
     }
     if (fd < 0) {
-        orbis_log_add("ERR", "Falha ao abrir /dev/icc_fan");
+        int e = errno;
+        pthread_mutex_unlock(&g_fan_io_lock);
+        orbis_log_add("ERR", "Falha ao abrir /dev/icc_fan (errno=%d)", e);
         return -1;
     }
     uint8_t data[0x1c];
@@ -99,11 +144,13 @@ static int apply_fan_threshold(uint32_t temp_c) {
     data[5] = (uint8_t)temp_c;
     data[9] = 0x08;
     int rc = ioctl(fd, 0xC01C8F07, data);
+    int e = (rc != 0) ? errno : 0;
     close(fd);
+    pthread_mutex_unlock(&g_fan_io_lock);
     if (rc == 0) {
         orbis_log_add("FAN", "Alvo PS4 Slim aplicado: %u C", temp_c);
     } else {
-        orbis_log_add("ERR", "Falha ioctl SET /dev/icc_fan: %d", rc);
+        orbis_log_add("ERR", "Falha ioctl SET /dev/icc_fan: %d (errno=%d)", rc, e);
     }
     return rc;
 }
@@ -171,10 +218,7 @@ static void start_async_save_backup(const char *title_id) {
     }
     snprintf(copy, 32, "%.9s", title_id);
 
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, save_backup_worker, copy) == 0) {
-        pthread_detach(tid);
-    } else {
+    if (spawn_detached_thread(save_backup_worker, copy) != 0) {
         free(copy);
         pthread_mutex_lock(&g_backup_lock);
         g_backup_busy = 0;
@@ -182,11 +226,71 @@ static void start_async_save_backup(const char *title_id) {
     }
 }
 
+static void save_profile_file_locked(void) {
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "mode=%s\ntarget=%u\nalert=%u\n",
+                     mode_str(g_mode), g_target, g_alert);
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        (void)write_file_atomic(FAN_PROFILE_FILE, buf, (size_t)n);
+    }
+}
+
+static void load_profile_file(void) {
+    FILE *fp = fopen(FAN_PROFILE_FILE, "r");
+    if (!fp) return;
+
+    char mode_buf[16] = "";
+    int target_val = 0;
+    int alert_val = 0;
+    char line[64];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) {
+            line[--len] = '\0';
+        }
+        if (strncmp(line, "mode=", 5) == 0) {
+            snprintf(mode_buf, sizeof(mode_buf), "%s", line + 5);
+        } else if (strncmp(line, "target=", 7) == 0) {
+            target_val = atoi(line + 7);
+        } else if (strncmp(line, "alert=", 6) == 0) {
+            alert_val = atoi(line + 6);
+        }
+    }
+    fclose(fp);
+
+    pthread_mutex_lock(&g_th_lock);
+    if (strcmp(mode_buf, "stock") == 0) {
+        g_mode = FAN_STOCK;
+        g_target = 79;
+    } else if (strcmp(mode_buf, "silent") == 0) {
+        g_mode = FAN_SILENT;
+        g_target = 76;
+    } else if (strcmp(mode_buf, "balanced") == 0) {
+        g_mode = FAN_BALANCED;
+        g_target = 70;
+    } else if (strcmp(mode_buf, "cool") == 0) {
+        g_mode = FAN_COOL;
+        g_target = 62;
+    } else if (strcmp(mode_buf, "manual") == 0) {
+        g_mode = FAN_MANUAL;
+        if (target_val > 0) g_target = clamp_t(target_val);
+    }
+    if (alert_val > 0) {
+        g_alert = clamp_alert(alert_val);
+    }
+    if (g_alert < g_target) {
+        g_alert = g_target;
+    }
+    pthread_mutex_unlock(&g_th_lock);
+}
+
 static void set_profile_internal(const char *mode, int target_temp, int alert_temp, int from_auto);
 
 static void *thermal_worker(void *arg) {
     (void)arg;
     while (1) {
+        time_t now = time(NULL);
+
         pthread_mutex_lock(&g_th_lock);
         if (!g_th_run) {
             pthread_mutex_unlock(&g_th_lock);
@@ -197,18 +301,33 @@ static void *thermal_worker(void *arg) {
         uint32_t alert = g_alert;
         uint32_t prev = g_last_applied;
         time_t last_alert = g_last_alert;
+        time_t next_retry = g_fan_next_retry;
         pthread_mutex_unlock(&g_th_lock);
 
         uint32_t temp = 0;
         if (read_apu_temp(&temp) != 0) temp = 0;
 
-        if (cur_mode != FAN_STOCK && target != prev && apply_fan_threshold(target) == 0) {
-            pthread_mutex_lock(&g_th_lock);
-            g_last_applied = target;
-            pthread_mutex_unlock(&g_th_lock);
+        if (cur_mode != FAN_STOCK && target != prev && now >= next_retry) {
+            if (apply_fan_threshold(target) == 0) {
+                pthread_mutex_lock(&g_th_lock);
+                if (g_mode == cur_mode && g_target == target) {
+                    g_last_applied = target;
+                }
+                g_fan_fail_count = 0;
+                g_fan_next_retry = 0;
+                pthread_mutex_unlock(&g_th_lock);
+            } else {
+                pthread_mutex_lock(&g_th_lock);
+                g_fan_fail_count++;
+                int shift = g_fan_fail_count > 4 ? 4 : g_fan_fail_count;
+                int backoff = 2 << shift; /* 4s, 8s, 16s, 32s */
+                if (backoff > 60) backoff = 60;
+                g_fan_next_retry = now + backoff;
+                pthread_mutex_unlock(&g_th_lock);
+            }
         }
 
-        time_t now = time(NULL);
+        now = time(NULL);
         int do_alert = (temp >= alert && (now - last_alert) >= ALERT_COOLDOWN);
 
         pthread_mutex_lock(&g_th_lock);
@@ -295,6 +414,7 @@ static void load_rules_file(void) {
 
 void thermal_init(void) {
     load_rules_file();
+    load_profile_file();
     FILE *ab = fopen(AUTOBACKUP_FILE, "r");
     if (ab) {
         int v = 0;
@@ -306,9 +426,8 @@ void thermal_init(void) {
     if (read_apu_temp(&temp) == 0) {
         g_current = temp;
     }
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, thermal_worker, NULL) == 0) {
-        pthread_detach(tid);
+    if (spawn_detached_thread(thermal_worker, NULL) != 0) {
+        orbis_log_add("ERR", "Falha ao iniciar thermal_worker");
     }
 }
 
@@ -334,7 +453,7 @@ static void set_profile_internal(const char *mode, int target_temp, int alert_te
     if (mode && strcmp(mode, "stock") == 0) {
         g_mode = FAN_STOCK;
         g_target = 79;
-        should_apply = (g_last_applied != 0);
+        should_apply = 1;
         mode_changed = 1;
     } else if (mode && strcmp(mode, "silent") == 0) {
         g_mode = FAN_SILENT;
@@ -359,17 +478,40 @@ static void set_profile_internal(const char *mode, int target_temp, int alert_te
     }
     if (mode_changed) {
         g_auto_applied = from_auto ? 1 : 0;
+        g_fan_fail_count = 0;
+        g_fan_next_retry = 0;
     }
     if (alert_temp > 0) {
         g_alert = clamp_alert(alert_temp);
     }
+    if (g_alert < g_target) {
+        g_alert = g_target;
+    }
+    if (!from_auto) {
+        save_profile_file_locked();
+    }
+    fan_mode_t local_mode = g_mode;
     uint32_t t = g_target;
     pthread_mutex_unlock(&g_th_lock);
 
-    if (should_apply && apply_fan_threshold(t) == 0) {
-        pthread_mutex_lock(&g_th_lock);
-        g_last_applied = (g_mode == FAN_STOCK) ? 0 : t;
-        pthread_mutex_unlock(&g_th_lock);
+    if (should_apply) {
+        if (apply_fan_threshold(t) == 0) {
+            pthread_mutex_lock(&g_th_lock);
+            if (g_mode == local_mode && g_target == t) {
+                g_last_applied = (local_mode == FAN_STOCK) ? 0 : t;
+            }
+            g_fan_fail_count = 0;
+            g_fan_next_retry = 0;
+            pthread_mutex_unlock(&g_th_lock);
+        } else {
+            pthread_mutex_lock(&g_th_lock);
+            g_fan_fail_count++;
+            int shift = g_fan_fail_count > 4 ? 4 : g_fan_fail_count;
+            int backoff = 2 << shift;
+            if (backoff > 60) backoff = 60;
+            g_fan_next_retry = time(NULL) + backoff;
+            pthread_mutex_unlock(&g_th_lock);
+        }
     }
 }
 
@@ -444,16 +586,16 @@ int thermal_save_rule(const char *title_id, const char *mode) {
         return -1;
     }
 
-#ifndef HOST_SIM
-    mkdir(FAN_RULES_DIR, 0755);
-#endif
-    FILE *fp = fopen(FAN_RULES_FILE, "w");
-    if (fp) {
-        for (int i = 0; i < g_rules_count; i++) {
-            fprintf(fp, "%s=%s\n", g_rules[i].title_id, g_rules[i].mode);
-        }
-        fclose(fp);
+    char content[MAX_FAN_RULES * 40];
+    size_t pos = 0;
+    content[0] = '\0';
+    for (int i = 0; i < g_rules_count; i++) {
+        int w = snprintf(content + pos, sizeof(content) - pos, "%s=%s\n",
+                         g_rules[i].title_id, g_rules[i].mode);
+        if (w < 0 || pos + (size_t)w >= sizeof(content)) break;
+        pos += (size_t)w;
     }
+    (void)write_file_atomic(FAN_RULES_FILE, content, pos);
     pthread_mutex_unlock(&g_th_lock);
     orbis_log_add("FAN", "Regra salva: %s -> %s", title_id, mode);
     return 0;
@@ -462,13 +604,10 @@ int thermal_save_rule(const char *title_id, const char *mode) {
 void thermal_set_auto_backup(int enabled) {
     pthread_mutex_lock(&g_th_lock);
     g_auto_backup_saves = enabled ? 1 : 0;
-#ifndef HOST_SIM
-    mkdir(FAN_RULES_DIR, 0755);
-#endif
-    FILE *fp = fopen(AUTOBACKUP_FILE, "w");
-    if (fp) {
-        fprintf(fp, "%d\n", g_auto_backup_saves);
-        fclose(fp);
+    char buf[8];
+    int n = snprintf(buf, sizeof(buf), "%d\n", g_auto_backup_saves);
+    if (n > 0) {
+        (void)write_file_atomic(AUTOBACKUP_FILE, buf, (size_t)n);
     }
     pthread_mutex_unlock(&g_th_lock);
     orbis_log_add("SAVE", "Backup automatico ao fechar jogo: %s", enabled ? "ATIVADO" : "DESATIVADO");

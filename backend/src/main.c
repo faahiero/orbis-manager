@@ -6,10 +6,24 @@
 
 #include <sys/socket.h>
 #include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef HOST_SIM
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handle_shutdown_signal(int sig) {
+    (void)sig;
+    g_shutdown_requested = 1;
+}
+
+int orbis_shutdown_requested(void) {
+    return g_shutdown_requested != 0;
+}
+#endif
 
 #ifdef HOST_SIM
 void orbis_notify(const char *msg) {
@@ -297,7 +311,11 @@ void send_http_bytes(int fd, const char *status, const char *ctype, const char *
     size_t htot = (size_t)hlen;
     while (hsent < htot) {
         ssize_t n = send(fd, hdr + hsent, htot - hsent, 0);
-        if (n <= 0) return;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (n == 0) return;
         hsent += (size_t)n;
     }
 
@@ -305,7 +323,11 @@ void send_http_bytes(int fd, const char *status, const char *ctype, const char *
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, ptr + sent, len - sent, 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         sent += (size_t)n;
     }
 }
@@ -317,6 +339,15 @@ void send_http_json(int fd, const char *status, const char *json) {
 int main(void) {
     printf("[OrbisMgr] main() start\n"); fflush(stdout);
     signal(SIGPIPE, SIG_IGN);
+#ifdef HOST_SIM
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+#endif
     autosync_init();
     thermal_init();
     printf("[OrbisMgr] autosync_init() and thermal_init() done, starting http_server_run()\n"); fflush(stdout);

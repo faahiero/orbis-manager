@@ -16,10 +16,10 @@ export function PayloadsTab({
             <table className="om-table">
               <thead><tr><th>Payload</th><th>Tamanho</th><th>Ação</th></tr></thead>
               <tbody>
-                {status.payloads.map((p, i) => (
-                  <tr key={i}>
+                {status.payloads.map((p) => (
+                  <tr key={p.name}>
                     <td className="mono">{p.name}</td><td className="mono">{fmtSize(p.size)}</td>
-                    <td><button className="om-btn primary" onClick={() => onRunPayload(p.name)}>Executar</button></td>
+                    <td><button type="button" className="om-btn primary" onClick={() => onRunPayload(p.name)}>Executar</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -31,19 +31,20 @@ export function PayloadsTab({
       <div className="om-card">
         <div className="om-card-head">
           <span className="om-card-label">Plugins GoldHEN (/data/GoldHEN/plugins.ini)</span>
-          <button className="om-btn" onClick={onRefresh}>Atualizar</button>
+          <button type="button" className="om-btn" onClick={onRefresh}>Atualizar</button>
         </div>
         {plugins.length === 0 ? <div style={{ color: 'var(--muted)' }}>Nenhum plugin .prx encontrado em /data/GoldHEN/plugins</div> : (
           <div className="om-table-wrap">
             <table className="om-table">
               <thead><tr><th>Plugin (.prx)</th><th>Status</th><th>Ação</th></tr></thead>
               <tbody>
-                {plugins.map((pl, i) => (
-                  <tr key={i}>
+                {plugins.map((pl) => (
+                  <tr key={pl.name}>
                     <td className="mono">{pl.name}</td>
                     <td><span className={`om-pill ${pl.enabled ? 'ok' : ''}`}>{pl.enabled ? 'Ativo' : 'Inativo'}</span></td>
                     <td>
                       <button
+                        type="button"
                         className={`om-btn ${pl.enabled ? 'danger' : 'primary'}`}
                         onClick={() => onTogglePlugin(pl.name, pl.enabled ? 0 : 1)}
                       >

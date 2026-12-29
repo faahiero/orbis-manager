@@ -12,7 +12,8 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 HOST="127.0.0.1"
 PORT=7070
 BASE_URL="http://${HOST}:${PORT}"
-ORBIS_ROOT="/tmp/smoke_test"
+ORBIS_ROOT=""
+UPLOAD_TMP_FILE=""
 BINARY="${PROJECT_ROOT}/OrbisMgr-host"
 JUNIT_FILE="${PROJECT_ROOT}/smoke-results.xml"
 
@@ -41,6 +42,15 @@ log_error() {
     echo -e "${RED}[SMOKE]${NC} $*"
 }
 
+# Helper: escape XML special characters
+xml_escape() {
+    python3 - "$1" <<'PY'
+import sys
+from xml.sax.saxutils import escape
+print(escape(sys.argv[1], {'"': '&quot;', "'": '&apos;'}), end='')
+PY
+}
+
 # Helper: add JUnit testcase
 add_junit_testcase() {
     local name="$1"
@@ -49,17 +59,18 @@ add_junit_testcase() {
     local message="${4:-}"
     local output="${5:-}"
 
-    local status_attr=""
+    local esc_name
+    esc_name="$(xml_escape "$name")"
     local failure_content=""
     if [[ "$status" == "failed" ]]; then
-        status_attr=">"
-        failure_content="<failure message=\"${message//\"/&quot;}\"><![CDATA[${output}]]></failure>"
-    else
-        status_attr=">"
+        local esc_msg esc_out
+        esc_msg="$(xml_escape "$message")"
+        esc_out="$(xml_escape "$output")"
+        failure_content="<failure message=\"${esc_msg}\">${esc_out}</failure>"
     fi
 
     JUNIT_TESTCASES="${JUNIT_TESTCASES}
-    <testcase name=\"${name}\" classname=\"OrbisMgr.SmokeTests\" time=\"${duration}\"${status_attr}${failure_content}</testcase>"
+    <testcase name=\"${esc_name}\" classname=\"OrbisMgr.SmokeTests\" time=\"${duration}\">${failure_content}</testcase>"
 }
 
 # Helper: run a test with timing
@@ -184,13 +195,27 @@ http_post_multipart() {
 # Helper: check JSON has ok:true (for endpoints that return it)
 check_json_ok() {
     local json="$1"
-    echo "$json" | grep -q '"ok":true'
+    python3 - "$json" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) and data.get("ok") is True else 1)
+PY
 }
 
-# Helper: check JSON is valid and has expected structure
+# Helper: check JSON is valid object
 check_json_valid() {
     local json="$1"
-    echo "$json" | grep -q "^{" && echo "$json" | grep -q "}$"
+    python3 - "$json" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) else 1)
+PY
 }
 
 # Test functions for GET endpoints
@@ -230,6 +255,66 @@ test_fan_rules_endpoint() {
     local body
     body=$(http_get "/api/fan/rules")
     check_json_ok "$body"
+}
+
+test_fan_endpoint() {
+    local body
+    body=$(http_post "/api/fan" "mode=balanced&target=70" "200")
+    check_json_ok "$body" || return 1
+
+    local empty_body
+    empty_body=$(http_post "/api/fan" "" "400")
+    check_json_valid "$empty_body" || return 1
+
+    local non_num_body
+    non_num_body=$(http_post "/api/fan" "target=abc" "400")
+    check_json_valid "$non_num_body" || return 1
+}
+
+test_fan_rules_post_and_verify() {
+    local body
+    body=$(http_post "/api/fan/rules" "title_id=CUSA00911&mode=cool" "200")
+    check_json_ok "$body" || return 1
+
+    local rules_body
+    rules_body=$(http_get "/api/fan/rules")
+    python3 - "$rules_body" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+rules = d.get("rules", [])
+if not d.get("ok") or not isinstance(rules, list):
+    sys.exit(1)
+found = any(
+    isinstance(r, dict) and r.get("title_id") == "CUSA00911" and r.get("mode") == "cool"
+    for r in rules
+)
+sys.exit(0 if found else 1)
+PY
+}
+
+test_autosync_config_endpoint() {
+    local body
+    body=$(http_get "/api/autosync/config")
+    check_json_valid "$body"
+}
+
+test_autosync_health_endpoint() {
+    local body
+    body=$(http_get "/api/autosync/health")
+    check_json_valid "$body"
+}
+
+test_app_launch_invalid_title_id() {
+    local body
+    body=$(http_post "/api/app/launch" "title_id=INVALID" "400")
+    check_json_valid "$body"
+}
+
+test_method_not_allowed_405() {
+    http_get "/api/power" "405" >/dev/null || return 1
+    http_get "/api/fan" "405" >/dev/null || return 1
+    http_get "/api/notify" "405" >/dev/null || return 1
+    http_post "/api/autosync/health" "" "405" >/dev/null || return 1
 }
 
 test_files_list_endpoint() {
@@ -296,21 +381,53 @@ test_files_copy_endpoint() {
 }
 
 test_files_save_endpoint() {
+    local expected_content="Hello World Raw Smoke Test"
+    local response
+    response=$(curl -sS -w "\n%{http_code}" \
+        -H "Host: ${HOST}:${PORT}" \
+        -H "Origin: http://${HOST}:${PORT}" \
+        -H "Referer: http://${HOST}:${PORT}/" \
+        -H "Content-Type: text/plain" \
+        -X POST \
+        --data-binary "$expected_content" \
+        "${BASE_URL}/api/files/save?path=/data/smoke_test_save.txt" 2>&1) || return 1
+
+    local http_code
+    http_code=$(echo "$response" | tail -1)
     local body
-    body=$(http_post "/api/files/save" "path=/data/smoke_test_save.txt&content=Hello%20World")
-    check_json_ok "$body"
+    body=$(echo "$response" | head -n -1)
+
+    if [[ "$http_code" != "200" ]]; then
+        echo "Expected HTTP 200, got $http_code"
+        echo "Body: $body"
+        return 1
+    fi
+
+    check_json_ok "$body" || return 1
+
+    local saved_file="${ORBIS_ROOT}/data/smoke_test_save.txt"
+    if [[ ! -f "$saved_file" ]]; then
+        echo "Saved file missing on disk: $saved_file"
+        return 1
+    fi
+    local actual_content
+    actual_content="$(cat "$saved_file")"
+    if [[ "$actual_content" != "$expected_content" ]]; then
+        echo "Disk content mismatch: expected '$expected_content', got '$actual_content'"
+        return 1
+    fi
 }
 
 test_files_upload_endpoint() {
     # Create a test file to upload
-    echo "upload test content" > /tmp/smoke_upload_test.txt
+    echo "upload test content" > "$UPLOAD_TMP_FILE"
 
     local response
     response=$(curl -sS -w "\n%{http_code}" \
         -H "Host: ${HOST}:${PORT}" \
         -H "Origin: http://${HOST}:${PORT}" \
         -H "Referer: http://${HOST}:${PORT}/" \
-        -F "file=@/tmp/smoke_upload_test.txt" \
+        -F "file=@${UPLOAD_TMP_FILE}" \
         "${BASE_URL}/api/files/upload?path=/data/smoke_upload_test.txt" 2>&1) || return 1
 
     local http_code
@@ -456,44 +573,69 @@ test_streaming_zip() {
     fi
 }
 
-test_server_stops_cleanly() {
-    # Send exit action to /api/power
+run_server_stops_cleanly_test() {
+    local name="Server stops cleanly on /api/power exit"
+    local start_time end_time duration output="" exit_code=0
+    start_time=$(date +%s.%N)
+
     local body
-    body=$(http_post "/api/power" "action=exit")
-    check_json_ok "$body"
+    if ! body=$(http_post "/api/power" "action=exit" 2>&1); then
+        output="$body"
+        exit_code=1
+    elif ! check_json_ok "$body"; then
+        output="Invalid response: $body"
+        exit_code=1
+    else
+        # Wait for process to exit in parent shell so wait() returns real exit status
+        local max_wait=10
+        local waited=0
+        while kill -0 "$SERVER_PID" 2>/dev/null; do
+            sleep 0.5
+            waited=$((waited + 1))
+            if [[ $waited -gt $max_wait ]]; then
+                output="Server did not exit cleanly within $((max_wait / 2))s"
+                exit_code=1
+                break
+            fi
+        done
 
-    # Wait for process to exit
-    local max_wait=10
-    local waited=0
-    while kill -0 "$SERVER_PID" 2>/dev/null; do
-        sleep 0.5
-        waited=$((waited + 1))
-        if [[ $waited -gt $max_wait ]]; then
-            echo "Server did not exit cleanly within ${max_wait}s"
-            return 1
+        if [[ $exit_code -eq 0 ]]; then
+            local srv_rc=0
+            wait "$SERVER_PID" || srv_rc=$?
+            SERVER_PID=""
+            if [[ $srv_rc -ne 0 ]]; then
+                output="Server exited with code $srv_rc"
+                exit_code=1
+            fi
         fi
-    done
+    fi
 
-    # Check exit code
-    wait "$SERVER_PID" 2>/dev/null || true
-    local exit_code=$?
-    if [[ $exit_code -ne 0 ]]; then
-        echo "Server exited with code $exit_code"
-        return 1
+    end_time=$(date +%s.%N)
+    duration=$(awk "BEGIN {print ${end_time} - ${start_time}}")
+    TESTS_RUN=$((TESTS_RUN + 1))
+
+    if [[ $exit_code -eq 0 ]]; then
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        log "${GREEN}PASS${NC}: $name (${duration}s)"
+        add_junit_testcase "$name" "passed" "$duration"
+    else
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        log_error "${RED}FAIL${NC}: $name (${duration}s)"
+        log_error "  Output: $output"
+        add_junit_testcase "$name" "failed" "$duration" "Test failed" "$output"
     fi
 }
 
 # Main execution
 main() {
+    ORBIS_ROOT="$(mktemp -d -t orbis-smoke-XXXXXX)"
+    UPLOAD_TMP_FILE="$(mktemp -t orbis-smoke-upload-XXXXXX)"
+    mkdir -p "$ORBIS_ROOT/data"
+
     log "Starting OrbisMgr-host smoke tests"
     log "ORBIS_ROOT: $ORBIS_ROOT"
     log "Binary: $BINARY"
     log "Base URL: $BASE_URL"
-
-    # Cleanup any previous test runs
-    pkill -f "OrbisMgr-host" 2>/dev/null || true
-    rm -rf "$ORBIS_ROOT"
-    mkdir -p "$ORBIS_ROOT/data"
 
     # Build if binary doesn't exist
     if [[ ! -f "$BINARY" ]]; then
@@ -529,13 +671,18 @@ main() {
     run_test "GET /api/plugins" test_plugins_endpoint
     run_test "GET /api/klog" test_klog_endpoint
     run_test "GET /api/fan/rules" test_fan_rules_endpoint
+    run_test "GET /api/autosync/config" test_autosync_config_endpoint
+    run_test "GET /api/autosync/health" test_autosync_health_endpoint
     run_test "GET /api/files?path=/data" test_files_list_endpoint
 
     # Run POST endpoint tests (with CSRF protection)
     log "=== Testing POST endpoints with CSRF ==="
     run_test "POST /api/power (buzzer)" test_power_endpoint
     run_test "POST /api/notify" test_notify_endpoint
+    run_test "POST /api/fan (valid, empty 400, non-numeric 400)" test_fan_endpoint
+    run_test "POST /api/fan/rules (save & verify)" test_fan_rules_post_and_verify
     run_test "POST /api/app/launch" test_app_launch_endpoint
+    run_test "POST /api/app/launch (invalid title_id 400)" test_app_launch_invalid_title_id
     run_test "POST /api/app/kill" test_app_kill_endpoint
     run_test "POST /api/files/mkdir" test_files_mkdir_endpoint
     run_test "POST /api/files/delete" test_files_delete_endpoint
@@ -549,22 +696,22 @@ main() {
     run_test "Path traversal blocked (/data/../../etc/passwd)" test_path_traversal_blocked
     run_test "CSRF blocked (evil.com origin)" test_csrf_blocked_evil_origin
     run_test "CSRF blocked (no origin header)" test_csrf_blocked_no_origin
+    run_test "HTTP 405 Method Not Allowed checks" test_method_not_allowed_405
 
     # Streaming tests
     log "=== Testing streaming endpoints ==="
     run_test "Streaming download /api/files/download" test_streaming_download
     run_test "Streaming zip /api/files/zip" test_streaming_zip
 
-    # Test clean shutdown
+    # Test clean shutdown (must run in parent shell to wait on SERVER_PID)
     log "=== Testing clean shutdown ==="
-    run_test "Server stops cleanly on /api/power exit" test_server_stops_cleanly
-
-    # Server should be stopped now
-    SERVER_PID=""
+    run_server_stops_cleanly_test
 
     # Cleanup
     rm -rf "$ORBIS_ROOT"
-    rm -f /tmp/smoke_upload_test.txt
+    rm -f "$UPLOAD_TMP_FILE"
+    ORBIS_ROOT=""
+    UPLOAD_TMP_FILE=""
 
     # Generate JUnit XML
     log "Generating JUnit XML report: $JUNIT_FILE"
@@ -604,7 +751,12 @@ cleanup() {
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    pkill -f "OrbisMgr-host" 2>/dev/null || true
+    if [[ -n "${ORBIS_ROOT:-}" && -d "$ORBIS_ROOT" ]]; then
+        rm -rf "$ORBIS_ROOT"
+    fi
+    if [[ -n "${UPLOAD_TMP_FILE:-}" && -f "$UPLOAD_TMP_FILE" ]]; then
+        rm -f "$UPLOAD_TMP_FILE"
+    fi
 }
 trap cleanup EXIT INT TERM
 

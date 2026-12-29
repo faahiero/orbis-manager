@@ -28,6 +28,18 @@
 #define PFS_IOCTL_SBL_GEN_KEY 0x40845303UL
 #define PFS_MIN_BLOCKS        96ULL
 #define PFS_MAX_BLOCKS        32768ULL
+#define PFS_MOCK_DEPTH_MAX    16
+
+static void pfs_secure_zero(void *p, size_t n) {
+    if (!p) return;
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) {
+        *vp++ = 0;
+    }
+}
+
+static unsigned int g_bak_seq = 0;
+static pthread_mutex_t g_bak_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------- Validation ---------- */
 
@@ -108,7 +120,13 @@ static void pfs_volume_path_existing(const char *user_hex, const char *title_id,
     pfs_save_dir(user_hex, title_id, sdir, sizeof(sdir));
     snprintf(out, out_len, "%s/sdimg_%s", sdir, dir_name);
     struct stat st;
-    if (lstat(out, &st) == 0 && !S_ISLNK(st.st_mode)) {
+    if (lstat(out, &st) == 0 &&
+#ifdef HOST_SIM
+        S_ISDIR(st.st_mode)
+#else
+        S_ISREG(st.st_mode)
+#endif
+    ) {
         return;
     }
     snprintf(out, out_len, "%s/%s", sdir, dir_name);
@@ -136,13 +154,25 @@ static int pfs_mkdir_p(const char *path, mode_t mode) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+            if (tmp[0] != '\0') {
+                if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+                struct stat st;
+                if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+            }
             *p = '/';
         }
     }
     if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
     struct stat st;
     return (lstat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+}
+
+static int pfs_fsync_dir(const char *dir_path) {
+    int fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc;
 }
 
 static int pfs_cmp_slot(const void *a, const void *b) {
@@ -163,10 +193,158 @@ int ps4_pfs_slot_exists(const char *user_hex, const char *title_id, const char *
         return 0;
     }
     pfs_volume_path_existing(user_hex, title_id, dir_name, vp, sizeof(vp));
-    if (lstat(vp, &vst) != 0 || S_ISLNK(vst.st_mode)) {
+    if (lstat(vp, &vst) != 0 ||
+#ifdef HOST_SIM
+        !S_ISDIR(vst.st_mode)
+#else
+        !S_ISREG(vst.st_mode)
+#endif
+    ) {
         return 0;
     }
     return 1;
+}
+
+int ps4_pfs_slot_size_bytes(const char *user_hex, const char *title_id,
+                            const char *dir_name, uint64_t *out_bytes) {
+    if (!out_bytes) return -1;
+    *out_bytes = 0;
+    if (!ps4_pfs_slot_exists(user_hex, title_id, dir_name)) return -1;
+#ifdef HOST_SIM
+    *out_bytes = PFS_MAX_BLOCKS * 32768ULL;
+    return 0;
+#else
+    char vp[PFS_PATH_MAX];
+    pfs_volume_path_existing(user_hex, title_id, dir_name, vp, sizeof(vp));
+    struct stat vst;
+    if (lstat(vp, &vst) != 0 || !S_ISREG(vst.st_mode) || vst.st_size < 0) {
+        return -1;
+    }
+    *out_bytes = (uint64_t)vst.st_size;
+    return 0;
+#endif
+}
+
+static int pfs_remove_volume(const char *path, int depth) {
+    if (depth > PFS_MOCK_DEPTH_MAX) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    if (S_ISLNK(st.st_mode)) return -1;
+#ifdef HOST_SIM
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (!d) return -1;
+        int rc = 0;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char c[PFS_PATH_MAX];
+            int n = snprintf(c, sizeof(c), "%s/%s", path, ent->d_name);
+            if (n < 0 || (size_t)n >= sizeof(c)) { rc = -1; continue; }
+            if (pfs_remove_volume(c, depth + 1) != 0) rc = -1;
+        }
+        closedir(d);
+        if (rmdir(path) != 0 && errno != ENOENT) rc = -1;
+        return rc;
+    }
+    return (unlink(path) == 0 || errno == ENOENT) ? 0 : -1;
+#else
+    if (!S_ISREG(st.st_mode)) return -1;
+    return (unlink(path) == 0 || errno == ENOENT) ? 0 : -1;
+#endif
+}
+
+int ps4_pfs_delete_slot(const char *user_hex, const char *title_id,
+                        const char *dir_name) {
+    if (!pfs_valid_user_hex(user_hex) || !pfs_valid_title_id(title_id) ||
+        !pfs_valid_dir_name(dir_name)) {
+        return -1;
+    }
+    char sdir[PFS_PATH_MAX], kp[PFS_PATH_MAX], vp_sd[PFS_PATH_MAX], vp_leg[PFS_PATH_MAX];
+    pfs_save_dir(user_hex, title_id, sdir, sizeof(sdir));
+    pfs_key_path(user_hex, title_id, dir_name, kp, sizeof(kp));
+    snprintf(vp_sd, sizeof(vp_sd), "%s/sdimg_%s", sdir, dir_name);
+    snprintf(vp_leg, sizeof(vp_leg), "%s/%s", sdir, dir_name);
+
+    int rc = 0;
+    struct stat kst;
+    if (lstat(kp, &kst) == 0) {
+        if (!S_ISREG(kst.st_mode) || (unlink(kp) != 0 && errno != ENOENT)) {
+            rc = -1;
+        }
+    } else if (errno != ENOENT) {
+        rc = -1;
+    }
+
+    struct stat vst;
+    if (lstat(vp_sd, &vst) == 0) {
+        if (pfs_remove_volume(vp_sd, 0) != 0) rc = -1;
+    } else if (errno == ENOENT) {
+        if (pfs_remove_volume(vp_leg, 0) != 0) rc = -1;
+    } else {
+        rc = -1;
+    }
+
+    (void)pfs_fsync_dir(sdir);
+    return rc;
+}
+
+int ps4_pfs_replace_slot(const char *user_hex, const char *title_id,
+                         const char *src_dir_name, const char *dst_dir_name) {
+    if (!pfs_valid_user_hex(user_hex) || !pfs_valid_title_id(title_id) ||
+        !pfs_valid_dir_name(src_dir_name) || !pfs_valid_dir_name(dst_dir_name)) {
+        return -1;
+    }
+    if (strcmp(src_dir_name, dst_dir_name) == 0) return -1;
+    if (!ps4_pfs_slot_exists(user_hex, title_id, src_dir_name)) return -1;
+
+    char sdir[PFS_PATH_MAX];
+    char src_k[PFS_PATH_MAX], src_v[PFS_PATH_MAX];
+    char dst_k[PFS_PATH_MAX], dst_v_new[PFS_PATH_MAX], dst_v_old[PFS_PATH_MAX];
+    char bak_k[PFS_PATH_MAX], bak_v[PFS_PATH_MAX];
+
+    pfs_save_dir(user_hex, title_id, sdir, sizeof(sdir));
+    pfs_key_path(user_hex, title_id, src_dir_name, src_k, sizeof(src_k));
+    pfs_volume_path_existing(user_hex, title_id, src_dir_name, src_v, sizeof(src_v));
+    pfs_key_path(user_hex, title_id, dst_dir_name, dst_k, sizeof(dst_k));
+    snprintf(dst_v_new, sizeof(dst_v_new), "%s/sdimg_%s", sdir, dst_dir_name);
+    pfs_volume_path_existing(user_hex, title_id, dst_dir_name, dst_v_old, sizeof(dst_v_old));
+
+    pthread_mutex_lock(&g_bak_lock);
+    unsigned int seq = ++g_bak_seq;
+    pthread_mutex_unlock(&g_bak_lock);
+    snprintf(bak_k, sizeof(bak_k), "%s/.bak.%u.%u.bin", sdir, (unsigned)(getpid() & 0xFFFF), seq);
+    snprintf(bak_v, sizeof(bak_v), "%s/.bak.%u.%u.vol", sdir, (unsigned)(getpid() & 0xFFFF), seq);
+
+    struct stat st;
+    int had_dst_k = (lstat(dst_k, &st) == 0);
+    int had_dst_v = (lstat(dst_v_old, &st) == 0);
+
+    if (had_dst_k && rename(dst_k, bak_k) != 0) {
+        return -1;
+    }
+    if (had_dst_v && rename(dst_v_old, bak_v) != 0) {
+        if (had_dst_k) (void)rename(bak_k, dst_k);
+        return -1;
+    }
+    if (rename(src_k, dst_k) != 0) {
+        if (had_dst_v) (void)rename(bak_v, dst_v_old);
+        if (had_dst_k) (void)rename(bak_k, dst_k);
+        return -1;
+    }
+    if (rename(src_v, dst_v_new) != 0) {
+        (void)rename(dst_k, src_k);
+        if (had_dst_v) (void)rename(bak_v, dst_v_old);
+        if (had_dst_k) (void)rename(bak_k, dst_k);
+        return -1;
+    }
+
+    if (had_dst_k) (void)unlink(bak_k);
+    if (had_dst_v) (void)pfs_remove_volume(bak_v, 0);
+    (void)pfs_fsync_dir(sdir);
+    return 0;
 }
 
 int ps4_pfs_list_slots(const char *user_hex, const char *title_id,
@@ -243,7 +421,7 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
                                const char *dir_name, const char *main_title,
                                const char *sub_title, const char *detail,
                                uint64_t blocks, uint64_t free_blocks,
-                               uint64_t account_id_u64) {
+                               uint64_t account_id_u64, uint32_t user_param) {
     if (!pfs_valid_user_hex(user_hex) || !pfs_valid_title_id(title_id) ||
         !pfs_valid_dir_name(dir_name)) {
         return -1;
@@ -257,7 +435,7 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
     char *end = NULL;
     errno = 0;
     unsigned long uid_ul = strtoul(user_hex, &end, 16);
-    if (errno != 0 || !end || *end != '\0') return -1;
+    if (errno != 0 || !end || *end != '\0' || uid_ul == 0 || uid_ul > 0xFFFFFFFFul) return -1;
     int64_t user_id_num = (int64_t)(uint32_t)uid_ul;
 
     char db_path[PFS_PATH_MAX];
@@ -272,6 +450,17 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
             orbis_log_add("AUTOSYNC", "savedata.db: falha ao criar diretorio %s (errno=%d)", parent, errno);
             return -1;
         }
+    }
+
+    struct stat db_st;
+    if (lstat(db_path, &db_st) == 0) {
+        if (!S_ISREG(db_st.st_mode)) {
+            orbis_log_add("AUTOSYNC", "savedata.db: caminho nao e arquivo regular (symlink?): %s", db_path);
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        orbis_log_add("AUTOSYNC", "savedata.db: lstat falhou (%s, errno=%d)", db_path, errno);
+        return -1;
     }
 
     sqlite3 *db = NULL;
@@ -310,6 +499,14 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
     const char *st = sub_title ? sub_title : "";
     const char *dt = detail ? detail : "";
 
+    rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        orbis_log_add("AUTOSYNC", "savedata.db: BEGIN IMMEDIATE falhou: %s", errmsg ? errmsg : "?");
+        sqlite3_free(errmsg);
+        sqlite3_close(db);
+        return -1;
+    }
+
     /* Check if row exists */
     sqlite3_stmt *stmt = NULL;
     int64_t existing_id = -1;
@@ -320,14 +517,22 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
     if (rc == SQLITE_OK && stmt) {
         sqlite3_bind_text(stmt, 1, title_id, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 2, dir_name, -1, SQLITE_STATIC);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
+        int step_rc = sqlite3_step(stmt);
+        if (step_rc == SQLITE_ROW) {
             existing_id = sqlite3_column_int64(stmt, 0);
+        } else if (step_rc != SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            orbis_log_add("AUTOSYNC", "savedata.db: SELECT falhou: %s", sqlite3_errmsg(db));
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            sqlite3_close(db);
+            return -1;
         }
         sqlite3_finalize(stmt);
         stmt = NULL;
     } else {
         if (stmt) sqlite3_finalize(stmt);
         orbis_log_add("AUTOSYNC", "savedata.db: prepare SELECT falhou: %s", sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         sqlite3_close(db);
         return -1;
     }
@@ -336,27 +541,29 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
         rc = sqlite3_prepare_v2(
             db,
             "UPDATE savedata SET main_title=?1, sub_title=?2, detail=?3, tmp_dir_name='', "
-            "is_broken=0, blocks=?4, free_blocks=?5, size_kib=?6, mtime=?7, fake_broken=0, "
-            "account_id=?8, user_id=?9, faked_owner=0, game_title_id=?10, "
-            "account_id_in_usb_path=?11 WHERE id=?12;",
+            "is_broken=0, user_param=?4, blocks=?5, free_blocks=?6, size_kib=?7, mtime=?8, fake_broken=0, "
+            "account_id=?9, user_id=?10, faked_owner=0, game_title_id=?11, "
+            "account_id_in_usb_path=?12 WHERE id=?13;",
             -1, &stmt, NULL);
         if (rc != SQLITE_OK || !stmt) {
             orbis_log_add("AUTOSYNC", "savedata.db: prepare UPDATE falhou: %s", sqlite3_errmsg(db));
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             sqlite3_close(db);
             return -1;
         }
         sqlite3_bind_text(stmt, 1, mt, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 2, st, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 3, dt, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)blocks);
-        sqlite3_bind_int64(stmt, 5, (sqlite3_int64)free_blocks);
-        sqlite3_bind_int64(stmt, 6, (sqlite3_int64)size_kib);
-        sqlite3_bind_text(stmt, 7, mtime, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)account_id_u64);
-        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)user_id_num);
-        sqlite3_bind_text(stmt, 10, title_id, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 11, aid_hex, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 12, (sqlite3_int64)existing_id);
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)(uint64_t)user_param);
+        sqlite3_bind_int64(stmt, 5, (sqlite3_int64)blocks);
+        sqlite3_bind_int64(stmt, 6, (sqlite3_int64)free_blocks);
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)size_kib);
+        sqlite3_bind_text(stmt, 8, mtime, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)account_id_u64);
+        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)user_id_num);
+        sqlite3_bind_text(stmt, 11, title_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 12, aid_hex, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 13, (sqlite3_int64)existing_id);
     } else {
         rc = sqlite3_prepare_v2(
             db,
@@ -365,10 +572,11 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
             "is_broken, user_param, blocks, free_blocks, size_kib, mtime, fake_broken, "
             "account_id, user_id, faked_owner, cloud_icon_url, cloud_revision, "
             "game_title_id, account_id_in_usb_path"
-            ") VALUES(?1, ?2, ?3, ?4, ?5, '', 0, 0, ?6, ?7, ?8, ?9, 0, ?10, ?11, 0, '', 0, ?12, ?13);",
+            ") VALUES(?1, ?2, ?3, ?4, ?5, '', 0, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, 0, '', 0, ?13, ?14);",
             -1, &stmt, NULL);
         if (rc != SQLITE_OK || !stmt) {
             orbis_log_add("AUTOSYNC", "savedata.db: prepare INSERT falhou: %s", sqlite3_errmsg(db));
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             sqlite3_close(db);
             return -1;
         }
@@ -377,14 +585,15 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
         sqlite3_bind_text(stmt, 3, mt, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 4, st, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 5, dt, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 6, (sqlite3_int64)blocks);
-        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)free_blocks);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)size_kib);
-        sqlite3_bind_text(stmt, 9, mtime, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)account_id_u64);
-        sqlite3_bind_int64(stmt, 11, (sqlite3_int64)user_id_num);
-        sqlite3_bind_text(stmt, 12, title_id, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 13, aid_hex, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 6, (sqlite3_int64)(uint64_t)user_param);
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)blocks);
+        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)free_blocks);
+        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)size_kib);
+        sqlite3_bind_text(stmt, 10, mtime, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 11, (sqlite3_int64)account_id_u64);
+        sqlite3_bind_int64(stmt, 12, (sqlite3_int64)user_id_num);
+        sqlite3_bind_text(stmt, 13, title_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 14, aid_hex, -1, SQLITE_STATIC);
     }
 
     rc = sqlite3_step(stmt);
@@ -392,15 +601,26 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
     if (rc != SQLITE_DONE) {
         orbis_log_add("AUTOSYNC", "savedata.db: upsert falhou (%s/%s/%s): %s",
                       user_hex, title_id, dir_name, sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return -1;
+    }
+
+    rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        orbis_log_add("AUTOSYNC", "savedata.db: COMMIT falhou (%s/%s/%s): %s",
+                      user_hex, title_id, dir_name, errmsg ? errmsg : "?");
+        sqlite3_free(errmsg);
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         sqlite3_close(db);
         return -1;
     }
 
     sqlite3_close(db);
-    orbis_log_add("AUTOSYNC", "savedata.db %s: %s/%s/%s (blocks=%llu, aid=%s)",
+    orbis_log_add("AUTOSYNC", "savedata.db %s: %s/%s/%s (blocks=%llu, aid=%s, param=%u)",
                   existing_id >= 0 ? "UPDATE" : "INSERT",
                   user_hex, title_id, dir_name,
-                  (unsigned long long)blocks, aid_hex);
+                  (unsigned long long)blocks, aid_hex, (unsigned)user_param);
     return 0;
 }
 
@@ -428,7 +648,8 @@ static int mock_copy_file(const char *src, const char *dst) {
     return (r == 0) ? 0 : -1;
 }
 
-static int mock_copy_dir(const char *src, const char *dst) {
+static int mock_copy_dir(const char *src, const char *dst, int depth) {
+    if (depth > PFS_MOCK_DEPTH_MAX) return -1;
     DIR *d = opendir(src);
     if (!d) return -1;
     if (pfs_mkdir_p(dst, 0755) != 0) { closedir(d); return -1; }
@@ -437,12 +658,16 @@ static int mock_copy_dir(const char *src, const char *dst) {
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char sp[PFS_PATH_MAX], dp[PFS_PATH_MAX];
-        snprintf(sp, sizeof(sp), "%s/%s", src, ent->d_name);
-        snprintf(dp, sizeof(dp), "%s/%s", dst, ent->d_name);
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", src, ent->d_name);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", dst, ent->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sp) || dn < 0 || (size_t)dn >= sizeof(dp)) {
+            rc = -1;
+            break;
+        }
         struct stat st;
         if (lstat(sp, &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (mock_copy_dir(sp, dp) != 0) { rc = -1; break; }
+            if (mock_copy_dir(sp, dp, depth + 1) != 0) { rc = -1; break; }
         } else if (S_ISREG(st.st_mode)) {
             if (mock_copy_file(sp, dp) != 0) { rc = -1; break; }
         }
@@ -451,7 +676,8 @@ static int mock_copy_dir(const char *src, const char *dst) {
     return rc;
 }
 
-static void mock_rm_rf(const char *path) {
+static void mock_rm_rf(const char *path, int depth) {
+    if (depth > PFS_MOCK_DEPTH_MAX) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
@@ -461,8 +687,9 @@ static void mock_rm_rf(const char *path) {
         while ((ent = readdir(d)) != NULL) {
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
             char c[PFS_PATH_MAX];
-            snprintf(c, sizeof(c), "%s/%s", path, ent->d_name);
-            mock_rm_rf(c);
+            int n = snprintf(c, sizeof(c), "%s/%s", path, ent->d_name);
+            if (n < 0 || (size_t)n >= sizeof(c)) continue;
+            mock_rm_rf(c, depth + 1);
         }
         closedir(d);
     }
@@ -482,6 +709,10 @@ int ps4_pfs_mount(const char *user_hex, const char *title_id, const char *dir_na
                   bool read_only, char *out_mount_path, size_t mount_cap,
                   int *out_handle) {
     (void)read_only;
+    if (!out_mount_path || mount_cap < 64) return -1;
+    out_mount_path[0] = '\0';
+    if (out_handle) *out_handle = 0;
+
     if (!ps4_pfs_is_available()) return -1;
     if (!ps4_pfs_slot_exists(user_hex, title_id, dir_name)) return -1;
 
@@ -491,11 +722,13 @@ int ps4_pfs_mount(const char *user_hex, const char *title_id, const char *dir_na
     if (lstat(vp, &vst) != 0 || !S_ISDIR(vst.st_mode)) return -1;
 
     pfs_mount_root(mroot, sizeof(mroot));
+    int mn = snprintf(mp, sizeof(mp), "%s/%s_%s_%s", mroot, user_hex, title_id, dir_name);
+    if (mn < 0 || (size_t)mn >= sizeof(mp) || (size_t)mn >= mount_cap) return -1;
+
     if (pfs_mkdir_p(mroot, 0700) != 0) return -1;
-    snprintf(mp, sizeof(mp), "%s/%s_%s_%s", mroot, user_hex, title_id, dir_name);
-    mock_rm_rf(mp);
-    if (mock_copy_dir(vp, mp) != 0) {
-        mock_rm_rf(mp);
+    mock_rm_rf(mp, 0);
+    if (mock_copy_dir(vp, mp, 0) != 0) {
+        mock_rm_rf(mp, 0);
         return -1;
     }
 
@@ -504,7 +737,7 @@ int ps4_pfs_mount(const char *user_hex, const char *title_id, const char *dir_na
     snprintf(g_mock_mnt, sizeof(g_mock_mnt), "%s", mp);
     pthread_mutex_unlock(&g_mock_lock);
 
-    snprintf(out_mount_path, mount_cap, "%s", mp);
+    memcpy(out_mount_path, mp, (size_t)mn + 1);
     if (out_handle) *out_handle = 1;
     return 0;
 }
@@ -515,15 +748,15 @@ int ps4_pfs_umount(const char *mount_path, int handle, bool commit_changes) {
     int rc = 0;
     pthread_mutex_lock(&g_mock_lock);
     if (commit_changes && g_mock_src[0] != '\0' && strcmp(g_mock_mnt, mount_path) == 0) {
-        mock_rm_rf(g_mock_src);
-        rc = mock_copy_dir(mount_path, g_mock_src);
+        mock_rm_rf(g_mock_src, 0);
+        rc = mock_copy_dir(mount_path, g_mock_src, 0);
     }
     if (strcmp(g_mock_mnt, mount_path) == 0) {
         g_mock_src[0] = '\0';
         g_mock_mnt[0] = '\0';
     }
     pthread_mutex_unlock(&g_mock_lock);
-    mock_rm_rf(mount_path);
+    mock_rm_rf(mount_path, 0);
     return rc;
 }
 
@@ -541,16 +774,27 @@ int ps4_pfs_create_save(const char *user_hex, const char *title_id,
 
     pfs_key_path(user_hex, title_id, dir_name, kp, sizeof(kp));
     snprintf(vp, sizeof(vp), "%s/sdimg_%s", sdir, dir_name);
-    if (pfs_mkdir_p(vp, 0755) != 0) return -1;
 
     uint8_t fake_key[PFS_ENC_SEALEDKEY_LEN];
     memset(fake_key, 0, sizeof(fake_key));
     memcpy(fake_key, "pfsSKKey", 8);
-    int fd = open(kp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (fd < 0) return -1;
+    int fd = open(kp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        pfs_secure_zero(fake_key, sizeof(fake_key));
+        return -1;
+    }
     ssize_t w = write(fd, fake_key, sizeof(fake_key));
     close(fd);
-    return (w == (ssize_t)sizeof(fake_key)) ? 0 : -1;
+    pfs_secure_zero(fake_key, sizeof(fake_key));
+    if (w != (ssize_t)sizeof(fake_key)) {
+        (void)unlink(kp);
+        return -1;
+    }
+    if (mkdir(vp, 0755) != 0) {
+        (void)unlink(kp);
+        return -1;
+    }
+    return 0;
 }
 
 int ps4_pfs_get_open_psid(uint8_t out_psid[16]) {
@@ -661,6 +905,7 @@ static int pfs_decrypt_sealed_key(const uint8_t enc_key[PFS_ENC_SEALEDKEY_LEN],
     int rc = ioctl(fd, PFS_IOCTL_SBL_DEC_KEY, data);
     close(fd);
     if (rc != 0) {
+        pfs_secure_zero(data, sizeof(data));
         orbis_log_add("AUTOSYNC", "PFS: ioctl DEC falhou (rc=%d errno=%d)", rc, errno);
         return -1;
     }
@@ -669,9 +914,13 @@ static int pfs_decrypt_sealed_key(const uint8_t enc_key[PFS_ENC_SEALEDKEY_LEN],
     for (size_t i = 0; i < PFS_DEC_SEALEDKEY_LEN; i++) {
         if (data[PFS_ENC_SEALEDKEY_LEN + i] != 0) { nonzero = 1; break; }
     }
-    if (!nonzero) return -1;
+    if (!nonzero) {
+        pfs_secure_zero(data, sizeof(data));
+        return -1;
+    }
 
     memcpy(dec_key, data + PFS_ENC_SEALEDKEY_LEN, PFS_DEC_SEALEDKEY_LEN);
+    pfs_secure_zero(data, sizeof(data));
     return 0;
 }
 
@@ -685,11 +934,13 @@ static int pfs_generate_sealed_key(uint8_t enc_key[PFS_ENC_SEALEDKEY_LEN]) {
     int rc = ioctl(fd, PFS_IOCTL_SBL_GEN_KEY, data);
     close(fd);
     if (rc != 0) {
+        pfs_secure_zero(data, sizeof(data));
         orbis_log_add("AUTOSYNC", "PFS: ioctl GEN falhou (rc=%d errno=%d)", rc, errno);
         return -1;
     }
 
     memcpy(enc_key, data, PFS_ENC_SEALEDKEY_LEN);
+    pfs_secure_zero(data, sizeof(data));
     return 0;
 }
 
@@ -699,8 +950,13 @@ static int pfs_decrypt_key_file(const char *key_path, uint8_t dec_key[PFS_DEC_SE
     uint8_t enc_key[PFS_ENC_SEALEDKEY_LEN];
     ssize_t r = read(fd, enc_key, sizeof(enc_key));
     close(fd);
-    if (r != (ssize_t)sizeof(enc_key)) return -1;
-    return pfs_decrypt_sealed_key(enc_key, dec_key);
+    if (r != (ssize_t)sizeof(enc_key)) {
+        pfs_secure_zero(enc_key, sizeof(enc_key));
+        return -1;
+    }
+    int rc = pfs_decrypt_sealed_key(enc_key, dec_key);
+    pfs_secure_zero(enc_key, sizeof(enc_key));
+    return rc;
 }
 
 int ps4_pfs_is_available(void) {
@@ -729,25 +985,31 @@ int ps4_pfs_mount(const char *user_hex, const char *title_id, const char *dir_na
         orbis_log_add("AUTOSYNC", "PFS mount: chave ausente/invalida %s", kp);
         return -1;
     }
-    if (lstat(vp, &vst) != 0 || S_ISLNK(vst.st_mode)) {
+    if (lstat(vp, &vst) != 0 || !S_ISREG(vst.st_mode)) {
         orbis_log_add("AUTOSYNC", "PFS mount: imagem ausente/invalida %s", vp);
-        return -1;
-    }
-
-    uint8_t dec_key[PFS_DEC_SEALEDKEY_LEN];
-    if (pfs_decrypt_key_file(kp, dec_key) != 0) {
-        orbis_log_add("AUTOSYNC", "PFS mount: falha ao descriptografar %s", kp);
         return -1;
     }
 
     char mroot[PFS_PATH_MAX], mp[PFS_PATH_MAX];
     pfs_mount_root(mroot, sizeof(mroot));
-    if (pfs_mkdir_p(mroot, 0700) != 0) return -1;
     int mn = snprintf(mp, sizeof(mp), "%s/%s_%s_%s", mroot, user_hex, title_id, dir_name);
-    if (mn < 0 || (size_t)mn >= sizeof(mp)) return -1;
+    if (mn < 0 || (size_t)mn >= sizeof(mp) || (size_t)mn >= mount_cap) return -1;
+
+    uint8_t dec_key[PFS_DEC_SEALEDKEY_LEN];
+    if (pfs_decrypt_key_file(kp, dec_key) != 0) {
+        pfs_secure_zero(dec_key, sizeof(dec_key));
+        orbis_log_add("AUTOSYNC", "PFS mount: falha ao descriptografar %s", kp);
+        return -1;
+    }
+
+    if (pfs_mkdir_p(mroot, 0700) != 0) {
+        pfs_secure_zero(dec_key, sizeof(dec_key));
+        return -1;
+    }
 
     (void)rmdir(mp);
     if (mkdir(mp, 0700) != 0 && errno != EEXIST) {
+        pfs_secure_zero(dec_key, sizeof(dec_key));
         orbis_log_add("AUTOSYNC", "PFS mount: mkdir(%s) errno=%d", mp, errno);
         return -1;
     }
@@ -759,14 +1021,14 @@ int ps4_pfs_mount(const char *user_hex, const char *title_id, const char *dir_na
     opt.budgetid = "system";
 
     int handle = g_mount(&opt, vp, mp, dec_key);
-    memset(dec_key, 0, sizeof(dec_key));
+    pfs_secure_zero(dec_key, sizeof(dec_key));
     if (handle < 0) {
         orbis_log_add("AUTOSYNC", "PFS mount: sceFsMountSaveData(%s) falhou (0x%x)", vp, (unsigned)handle);
         (void)rmdir(mp);
         return -1;
     }
 
-    snprintf(out_mount_path, mount_cap, "%s", mp);
+    memcpy(out_mount_path, mp, (size_t)mn + 1);
     if (out_handle) *out_handle = handle;
     return 0;
 }
@@ -815,55 +1077,42 @@ int ps4_pfs_create_save(const char *user_hex, const char *title_id,
 
     uint8_t enc_key[PFS_ENC_SEALEDKEY_LEN];
     uint8_t dec_key[PFS_DEC_SEALEDKEY_LEN];
-    if (pfs_generate_sealed_key(enc_key) != 0) return -1;
-    if (pfs_decrypt_sealed_key(enc_key, dec_key) != 0) return -1;
+    memset(enc_key, 0, sizeof(enc_key));
+    memset(dec_key, 0, sizeof(dec_key));
 
-    int kfd = open(kp, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0644);
-    if (kfd < 0) {
-        memset(dec_key, 0, sizeof(dec_key));
-        return -1;
-    }
+    int ret = -1;
+    int created_kp = 0;
+    int created_vp = 0;
+
+    if (pfs_generate_sealed_key(enc_key) != 0) goto out;
+    if (pfs_decrypt_sealed_key(enc_key, dec_key) != 0) goto out;
+
+    int kfd = open(kp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (kfd < 0) goto out;
+    created_kp = 1;
     ssize_t kw = write(kfd, enc_key, sizeof(enc_key));
     int kfs = (kw == (ssize_t)sizeof(enc_key)) ? fsync(kfd) : -1;
     close(kfd);
-    if (kw != (ssize_t)sizeof(enc_key) || kfs != 0) {
-        memset(dec_key, 0, sizeof(dec_key));
-        unlink(kp);
-        return -1;
-    }
+    if (kw != (ssize_t)sizeof(enc_key) || kfs != 0) goto out;
 
-    int vfd = open(vp, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0644);
-    if (vfd < 0) {
-        memset(dec_key, 0, sizeof(dec_key));
-        unlink(kp);
-        return -1;
-    }
+    int vfd = open(vp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (vfd < 0) goto out;
+    created_vp = 1;
     int arc = g_ufs_alloc(vfd, volume_size, 0, 0);
     close(vfd);
     if (arc < 0) {
         orbis_log_add("AUTOSYNC", "PFS create: sceFsUfsAllocateSaveData falhou (0x%x)", (unsigned)arc);
-        memset(dec_key, 0, sizeof(dec_key));
-        unlink(vp);
-        unlink(kp);
-        return -1;
+        goto out;
     }
 
     PfsCreateOpt copt;
     memset(&copt, 0, sizeof(copt));
-    if (g_init_create(&copt) < 0) {
-        memset(dec_key, 0, sizeof(dec_key));
-        unlink(vp);
-        unlink(kp);
-        return -1;
-    }
+    if (g_init_create(&copt) < 0) goto out;
 
     int crc = g_create_img(&copt, vp, 0, volume_size, dec_key);
-    memset(dec_key, 0, sizeof(dec_key));
     if (crc < 0) {
         orbis_log_add("AUTOSYNC", "PFS create: sceFsCreatePfsSaveDataImage falhou (0x%x)", (unsigned)crc);
-        unlink(vp);
-        unlink(kp);
-        return -1;
+        goto out;
     }
 
     int sfd = open(vp, O_RDONLY | O_NOFOLLOW);
@@ -871,27 +1120,50 @@ int ps4_pfs_create_save(const char *user_hex, const char *title_id,
         (void)fsync(sfd);
         close(sfd);
     }
+    (void)pfs_fsync_dir(sdir);
 
     orbis_log_add("AUTOSYNC", "PFS create OK: %s/%s/%s (blocks=%llu, bytes=%llu)",
                   user_hex, title_id, dir_name,
                   (unsigned long long)blocks, (unsigned long long)volume_size);
-    return 0;
+    ret = 0;
+
+out:
+    pfs_secure_zero(enc_key, sizeof(enc_key));
+    pfs_secure_zero(dec_key, sizeof(dec_key));
+    if (ret != 0) {
+        if (created_vp) (void)unlink(vp);
+        if (created_kp) (void)unlink(kp);
+    }
+    return ret;
 }
 
 typedef int (*fn_get_open_psid_t)(uint8_t out[16]);
 
+static int                g_psid_init_state = 0; /* 0=untested, 1=ok, -1=failed */
+static fn_get_open_psid_t g_get_open_psid = NULL;
+
 int ps4_pfs_get_open_psid(uint8_t out_psid[16]) {
     if (!out_psid) return -1;
     memset(out_psid, 0, 16);
-    int32_t mod_res = 0;
-    int32_t kmod = sceKernelLoadStartModule("/system/common/lib/libkernel.sprx",
-                                            0, NULL, 0, NULL, &mod_res);
-    if (kmod < 0) return -1;
-    fn_get_open_psid_t fn = NULL;
-    if (sceKernelDlsym(kmod, "sceKernelGetOpenPsId", (void **)&fn) != 0 || !fn) {
-        return -1;
+
+    pthread_mutex_lock(&g_pfs_lock);
+    if (g_psid_init_state == 0) {
+        int32_t mod_res = 0;
+        int32_t kmod = sceKernelLoadStartModule("/system/common/lib/libkernel.sprx",
+                                                0, NULL, 0, NULL, &mod_res);
+        if (kmod >= 0 && sceKernelDlsym(kmod, "sceKernelGetOpenPsId",
+                                        (void **)&g_get_open_psid) == 0 && g_get_open_psid) {
+            g_psid_init_state = 1;
+        } else {
+            g_psid_init_state = -1;
+        }
     }
+    fn_get_open_psid_t fn = (g_psid_init_state == 1) ? g_get_open_psid : NULL;
+    pthread_mutex_unlock(&g_pfs_lock);
+
+    if (!fn) return -1;
     if (fn(out_psid) != 0) {
+        pfs_secure_zero(out_psid, 16);
         return -1;
     }
     return 0;

@@ -50,6 +50,28 @@ int ps4_pfs_create_save(const char *user_hex, const char *title_id,
                         const char *dir_name, uint64_t blocks);
 
 /*
+ * Returns the backing volume size in bytes for an existing save slot.
+ * Returns 0 on success, -1 if slot is missing or invalid.
+ */
+int ps4_pfs_slot_size_bytes(const char *user_hex, const char *title_id,
+                            const char *dir_name, uint64_t *out_bytes);
+
+/*
+ * Deletes a save slot's sealed key (<dir>.bin) and backing volume (sdimg_<dir>
+ * or legacy <dir>). Returns 0 on success (including if already absent), -1 on error.
+ */
+int ps4_pfs_delete_slot(const char *user_hex, const char *title_id,
+                        const char *dir_name);
+
+/*
+ * Atomically replaces dst_dir_name's sealed key and backing volume with those
+ * from src_dir_name (used when an existing slot is too small for the new save).
+ * Rolls back on failure and removes old backups on success.
+ */
+int ps4_pfs_replace_slot(const char *user_hex, const char *title_id,
+                         const char *src_dir_name, const char *dst_dir_name);
+
+/*
  * Inserts or updates the entry for (title_id, dir_name) in
  * /system_data/savedata/<user>/db/user/savedata.db.
  * If the database file does not exist yet (e.g. a brand-new local user),
@@ -59,7 +81,7 @@ int ps4_pfs_upsert_savedata_db(const char *user_hex, const char *title_id,
                                const char *dir_name, const char *main_title,
                                const char *sub_title, const char *detail,
                                uint64_t blocks, uint64_t free_blocks,
-                               uint64_t account_id_u64);
+                               uint64_t account_id_u64, uint32_t user_param);
 
 /*
  * Retrieves the console's 16-byte OpenPSID for PARAM.SFO PSID HMAC resigning.

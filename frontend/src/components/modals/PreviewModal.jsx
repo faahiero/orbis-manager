@@ -1,21 +1,39 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 
 export function PreviewModal({ isOpen, onClose, preview, onSave }) {
+  const [edited, setEdited] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setEdited(preview?.text || '');
+    setSaving(false);
+  }, [preview]);
+
   if (!isOpen || !preview) return null;
 
-  const [edited, setEdited] = useState(preview.text || '');
-
   const handleSave = async () => {
-    await onSave(preview.path, edited);
-    onClose();
+    if (saving) return;
+    setSaving(true);
+    try {
+      const ok = await onSave(preview.path, edited);
+      if (ok !== false) onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className="om-modal-bg" onClick={onClose}>
-      <div className="om-modal" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <strong className="mono">{preview.name}</strong>
-          <button className="om-btn" onClick={onClose}>Fechar</button>
+    <div className="om-modal-bg" onClick={() => { if (!saving) onClose(); }}>
+      <div
+        className="om-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={preview.name || 'Preview'}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8 }}>
+          <strong className="mono" style={{ overflowWrap: 'anywhere' }}>{preview.name}</strong>
+          <button type="button" className="om-btn" disabled={saving} onClick={onClose}>Fechar</button>
         </div>
         {preview.type === 'image' ? (
           <img src={preview.url} alt={preview.name} style={{ maxWidth: '100%', borderRadius: 8 }} />
@@ -26,11 +44,14 @@ export function PreviewModal({ isOpen, onClose, preview, onSave }) {
             <textarea
               className="om-input mono"
               value={edited}
+              disabled={saving}
               onChange={(e) => setEdited(e.target.value)}
               style={{ width: '100%', minHeight: 320, fontSize: 12, marginBottom: 10 }}
             />
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button className="om-btn primary" onClick={handleSave}>Salvar Alterações</button>
+              <button type="button" className="om-btn primary" disabled={saving} onClick={handleSave}>
+                {saving ? 'Salvando...' : 'Salvar Alterações'}
+              </button>
             </div>
           </div>
         )}

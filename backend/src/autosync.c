@@ -49,7 +49,9 @@
 
 /* Lock order: always acquire g_io_lock strictly OUTSIDE g_as_lock. */
 static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cfg_write_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_as_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int    g_tmp_slot_seq = 0;
 static AutoSyncConfig  g_cfg;
 static int             g_cfg_inited = 0;
 static time_t          g_last_sync_ts = 0;
@@ -147,8 +149,14 @@ static int mkdir_p(const char *path, mode_t mode) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
-                return -1;
+            if (tmp[0] != '\0') {
+                if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                    return -1;
+                }
+                struct stat cst;
+                if (lstat(tmp, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+                    return -1;
+                }
             }
             *p = '/';
         }
@@ -1010,19 +1018,6 @@ static uint64_t aid_le_to_u64(const uint8_t aid_le[8]) {
     return v;
 }
 
-/* ---------- Loopback save-mount helper client (orbis_save_helper.prx) ---------- */
-
-static int as_helper_port(void) {
-#ifdef HOST_SIM
-    const char *env = getenv("AUTOSYNC_HELPER_PORT");
-    if (env && env[0] != '\0') {
-        int p = 0;
-        if (parse_strict_int(env, 1, 65535, &p)) return p;
-    }
-#endif
-    return AS_HELPER_DEFAULT_PORT;
-}
-
 static int is_valid_save_dir_name(const char *s) {
     if (!s || s[0] == '\0') return 0;
     size_t len = strlen(s);
@@ -1036,6 +1031,66 @@ static int is_valid_save_dir_name(const char *s) {
         }
     }
     return 1;
+}
+
+static int is_valid_server_host(const char *s) {
+    if (!s || s[0] == '\0' || strlen(s) > 253 || has_ws_or_control(s)) return 0;
+
+    struct in_addr v4;
+    if (inet_pton(AF_INET, s, &v4) == 1) {
+#ifndef HOST_SIM
+        uint32_t h = ntohl(v4.s_addr);
+        if ((h >> 24) == 127u || h == 0u) return 0;
+#endif
+        return 1;
+    }
+
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, s, &v6) == 1) {
+#ifndef HOST_SIM
+        if (IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_UNSPECIFIED(&v6)) return 0;
+        if (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127u) return 0;
+#endif
+        return 1;
+    }
+
+    /* RFC 1123 hostname */
+    size_t len = strlen(s);
+    if (s[0] == '.' || s[len - 1] == '.') return 0;
+#ifndef HOST_SIM
+    if (strcasecmp(s, "localhost") == 0) return 0;
+#endif
+    size_t label_len = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '.') {
+            if (label_len == 0 || label_len > 63 || s[i - 1] == '-') return 0;
+            label_len = 0;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '-') {
+            if (label_len == 0 && c == '-') return 0;
+            label_len++;
+            if (label_len > 63) return 0;
+        } else {
+            return 0;
+        }
+    }
+    if (label_len == 0 || s[len - 1] == '-') return 0;
+    return 1;
+}
+
+/* ---------- Loopback save-mount helper client (orbis_save_helper.prx) ---------- */
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
+
+static int as_helper_port(void) {
+#ifdef HOST_SIM
+    const char *env = getenv("AUTOSYNC_HELPER_PORT");
+    if (env && env[0] != '\0') {
+        int p = 0;
+        if (parse_strict_int(env, 1, 65535, &p)) return p;
+    }
+#endif
+    return AS_HELPER_DEFAULT_PORT;
 }
 
 static int is_valid_mp_name(const char *s) {
@@ -1203,6 +1258,7 @@ static void helper_umount(const char *mp) {
         orbis_log_add("AUTOSYNC", "Aviso: Helper UMOUNT %s retornou falha", mp);
     }
 }
+#endif /* ORBIS_ENABLE_LEGACY_HELPER */
 
 /* ---------- Core backup logic ---------- */
 
@@ -1255,16 +1311,23 @@ static int do_backup_save(const char *user, const char *title_id,
     bool used_pfs = false;
     char pfs_mount_path[AS_PATH_MAX] = "";
     int pfs_handle = 0;
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
     bool used_helper = false;
     char helper_mp[32] = "";
     char helper_path[AS_PATH_MAX] = "";
+#endif
     char chosen_dir[32] = "";
     snprintf(chosen_dir, sizeof(chosen_dir), "%s", title_id);
 
     /* 1. Prefer native PFS mount (/dev/sbl_srv + libSceFsInternalForVsh.sprx). */
     if (ps4_pfs_is_available()) {
+        bool has_explicit_dir = (requested_dir && requested_dir[0] != '\0');
         char req_d[32] = "";
-        if (requested_dir && requested_dir[0] != '\0' && is_valid_save_dir_name(requested_dir)) {
+        if (has_explicit_dir) {
+            if (!is_valid_save_dir_name(requested_dir)) {
+                snprintf(out_err, err_len, "dir_name invalido");
+                goto cleanup;
+            }
             if (ps4_pfs_slot_exists(user, title_id, requested_dir)) {
                 snprintf(req_d, sizeof(req_d), "%s", requested_dir);
             } else {
@@ -1298,9 +1361,16 @@ static int do_backup_save(const char *user, const char *title_id,
                     pfs_mount_path[0] = '\0';
                 }
             }
+            if (!used_pfs && has_explicit_dir) {
+                orbis_log_add("AUTOSYNC", "Falha ao montar slot explicito %s/%s/%s via PFS nativo",
+                              user, title_id, req_d);
+                snprintf(out_err, err_len, "Falha ao montar slot '%s' via PFS nativo", req_d);
+                goto cleanup;
+            }
         }
     }
 
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
     /* 2. Legacy fallback: loopback save-mount helper when native PFS unavailable. */
     if (!used_pfs && helper_ping(NULL, 0)) {
         char req_d[32] = "";
@@ -1336,6 +1406,9 @@ static int do_backup_save(const char *user, const char *title_id,
     }
 
     const char *pack_src = used_pfs ? pfs_mount_path : (used_helper ? helper_path : save_dir);
+#else
+    const char *pack_src = used_pfs ? pfs_mount_path : save_dir;
+#endif
     bool decrypted = false;
     char game_name[128], app_ver[16];
     read_sfo_metadata(pack_src, title_id, &decrypted, game_name, sizeof(game_name), app_ver, sizeof(app_ver));
@@ -1346,11 +1419,13 @@ static int do_backup_save(const char *user, const char *title_id,
         (void)ps4_pfs_umount(pfs_mount_path, pfs_handle, false);
         pfs_mount_path[0] = '\0';
     }
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
     if (used_helper && helper_mp[0] != '\0') {
         /* Always unmount before network upload so the save is never left locked. */
         helper_umount(helper_mp);
         helper_mp[0] = '\0';
     }
+#endif
     if (pack_rc != 0) {
         snprintf(out_err, err_len, "Falha ao empacotar diretorio de save");
         goto cleanup;
@@ -1446,12 +1521,15 @@ void autosync_handle_post_config(int client_fd, const char *body) {
         return;
     }
 
+    pthread_mutex_lock(&g_cfg_write_lock);
+
     AutoSyncConfig next;
     get_cfg_copy(&next);
 
     char val[256];
     if (extract_form_param(body, "server_ip", val, sizeof(val)) == 0) {
-        if (val[0] == '\0' || strlen(val) >= sizeof(next.server_ip) || has_ws_or_control(val)) {
+        if (strlen(val) >= sizeof(next.server_ip) || !is_valid_server_host(val)) {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "server_ip invalido");
             return;
         }
@@ -1461,6 +1539,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
     if (extract_form_param(body, "server_port", val, sizeof(val)) == 0) {
         int port = 0;
         if (!parse_strict_int(val, 1, 65535, &port)) {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "server_port deve estar entre 1 e 65535");
             return;
         }
@@ -1469,6 +1548,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
 
     if (extract_form_param(body, "console_name", val, sizeof(val)) == 0) {
         if (val[0] == '\0' || strlen(val) >= sizeof(next.console_name) || has_control_chars(val)) {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "console_name invalido");
             return;
         }
@@ -1481,6 +1561,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
     if (extract_form_param(body, "api_token", val, sizeof(val)) == 0) {
         if (val[0] != '\0') {
             if (strlen(val) >= sizeof(next.api_token) || has_ws_or_control(val)) {
+                pthread_mutex_unlock(&g_cfg_write_lock);
                 send_error_json(client_fd, "400 Bad Request", 0, "api_token invalido");
                 return;
             }
@@ -1495,6 +1576,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
     if (extract_form_param(body, "poll_interval_sec", val, sizeof(val)) == 0) {
         int interval = 0;
         if (!parse_strict_int(val, 3, 3600, &interval)) {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "poll_interval_sec deve estar entre 3 e 3600");
             return;
         }
@@ -1504,6 +1586,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
     if (extract_form_param(body, "socket_timeout_sec", val, sizeof(val)) == 0) {
         int timeout_s = 0;
         if (!parse_strict_int(val, 2, 120, &timeout_s)) {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "socket_timeout_sec deve estar entre 2 e 120");
             return;
         }
@@ -1516,12 +1599,14 @@ void autosync_handle_post_config(int client_fd, const char *body) {
         } else if (strcmp(val, "0") == 0 || strcasecmp(val, "false") == 0) {
             next.enabled = false;
         } else {
+            pthread_mutex_unlock(&g_cfg_write_lock);
             send_error_json(client_fd, "400 Bad Request", 0, "enabled invalido");
             return;
         }
     }
 
     if (save_config_atomic(&next) != 0) {
+        pthread_mutex_unlock(&g_cfg_write_lock);
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao salvar config.ini");
         return;
     }
@@ -1530,6 +1615,7 @@ void autosync_handle_post_config(int client_fd, const char *body) {
     g_cfg = next;
     g_cfg_inited = 1;
     pthread_mutex_unlock(&g_as_lock);
+    pthread_mutex_unlock(&g_cfg_write_lock);
 
     orbis_log_add("AUTOSYNC", "Config salva: %s:%d (enabled=%d, token=%s)",
                   next.server_ip, next.server_port, next.enabled ? 1 : 0,
@@ -1548,7 +1634,11 @@ void autosync_handle_health(int client_fd) {
 
     bool pfs_native = ps4_pfs_is_available() ? true : false;
     char helper_proc[64] = "";
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
     bool helper_online = pfs_native ? true : (helper_ping(helper_proc, sizeof(helper_proc)) ? true : false);
+#else
+    bool helper_online = pfs_native;
+#endif
     if (pfs_native) {
         snprintf(helper_proc, sizeof(helper_proc), "pfs_native");
     }
@@ -1715,6 +1805,45 @@ void autosync_handle_backup(int client_fd, const char *req, const char *body) {
     send_http_json(client_fd, "200 OK", resp);
 }
 
+typedef struct {
+    char target_dir[AS_PATH_MAX];
+    char tmp_root[AS_PATH_MAX];
+    char work_dir[AS_PATH_MAX + 64];
+    char tar_path[AS_PATH_MAX + 96];
+    char stage_dir[AS_PATH_MAX + 96];
+    char rollback_dir[AS_PATH_MAX + 96];
+    char stage_sfo[AS_PATH_MAX + 128];
+    char pfs_mount_path[AS_PATH_MAX];
+    char local_ks[AS_PATH_MAX + 64];
+    char stage_ks[AS_PATH_MAX + 128];
+    char stage_sys[AS_PATH_MAX + 128];
+    char parent_dir[AS_PATH_MAX];
+    char helper_mount_path[AS_PATH_MAX];
+    AutoSyncSfoInfo stage_sfo_info;
+} RestoreWork;
+
+static int preserve_local_keystone(const char *src_root, RestoreWork *w) {
+    snprintf(w->local_ks, sizeof(w->local_ks), "%s/sce_sys/keystone", src_root);
+    snprintf(w->stage_ks, sizeof(w->stage_ks), "%s/sce_sys/keystone", w->stage_dir);
+    struct stat lks_st, sks_st;
+    int lks_ok = (lstat(w->local_ks, &lks_st) == 0 && S_ISREG(lks_st.st_mode) && lks_st.st_size > 0);
+    int sks_stat_rc = lstat(w->stage_ks, &sks_st);
+    int sks_missing_or_empty = (sks_stat_rc != 0 || !S_ISREG(sks_st.st_mode) || sks_st.st_size == 0);
+    if (lks_ok && sks_missing_or_empty) {
+        snprintf(w->stage_sys, sizeof(w->stage_sys), "%s/sce_sys", w->stage_dir);
+        if (mkdir_p(w->stage_sys, 0755) != 0) {
+            return -1;
+        }
+        if (sks_stat_rc == 0 && !S_ISREG(sks_st.st_mode)) {
+            rm_rf_all(w->stage_ks);
+        }
+        if (copy_file_checked(w->local_ks, w->stage_ks, 0644) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     char user[32] = "", tid[32] = "", ver[160] = "", dir_name[48] = "";
     char auto_resign_s[8] = "1", resign_aid_in[32] = "", force_s[8] = "0";
@@ -1730,6 +1859,14 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
 
     if (!is_valid_user_id(user)) {
         send_error_json(client_fd, "400 Bad Request", 0, "user invalido");
+        return;
+    }
+    char *uend_chk = NULL;
+    errno = 0;
+    unsigned long target_uid_ul = strtoul(user, &uend_chk, 16);
+    if (errno != 0 || !uend_chk || *uend_chk != '\0' ||
+        target_uid_ul == 0 || target_uid_ul > 0xFFFFFFFFul) {
+        send_error_json(client_fd, "400 Bad Request", 0, "user fora do intervalo valido (1..FFFFFFFF)");
         return;
     }
     if (!is_valid_save_title_id(tid)) {
@@ -1769,95 +1906,107 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
         return;
     }
 
+    RestoreWork *w = calloc(1, sizeof(*w));
+    uint8_t *sfo_buf = NULL;
+    size_t sfo_sz = 0;
+    bool keep_rollback = false;
+    int pfs_handle = 0;
+    bool pfs_mounted = false;
+    bool created_pfs_slot = false;
+    char tmp_pfs_slot[32] = "";
+    char effective_dir_name[32] = "";
+
+    if (!w) {
+        send_error_json(client_fd, "500 Internal Server Error", 0, "Sem memoria");
+        goto done;
+    }
+
     bool pfs_avail = ps4_pfs_is_available() ? true : false;
-    char target_dir[AS_PATH_MAX];
-    as_save_dir(user, tid, target_dir, sizeof(target_dir));
+    as_save_dir(user, tid, w->target_dir, sizeof(w->target_dir));
     struct stat target_st;
-    int target_exists = (lstat(target_dir, &target_st) == 0);
+    int target_exists = (lstat(w->target_dir, &target_st) == 0);
     if (target_exists && (S_ISLNK(target_st.st_mode) || !S_ISDIR(target_st.st_mode))) {
         send_error_json(client_fd, "400 Bad Request", 0, "Diretorio de destino invalido (symlink)");
         goto done;
     }
-    int overwrite_exists = target_exists;
-    if (pfs_avail && dir_name[0] != '\0') {
-        overwrite_exists = ps4_pfs_slot_exists(user, tid, dir_name);
-    }
-    if (overwrite_exists && !force) {
-        send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
-        goto done;
+
+    /* Early overwrite check only when explicit dir_name is given (or non-PFS raw mode).
+     * If PFS is available and dir_name is omitted, defer overwrite check until after SFO
+     * extraction so we inspect the real SAVEDATA_DIRECTORY slot. */
+    if (!force) {
+        if (pfs_avail && dir_name[0] != '\0') {
+            if (ps4_pfs_slot_exists(user, tid, dir_name)) {
+                send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
+                goto done;
+            }
+        } else if (!pfs_avail && target_exists) {
+            send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
+            goto done;
+        }
     }
 
-    char tmp_root[AS_PATH_MAX];
-    if (ensure_temp_dir(tmp_root, sizeof(tmp_root)) != 0) {
+    if (ensure_temp_dir(w->tmp_root, sizeof(w->tmp_root)) != 0) {
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao criar diretorio temporario");
         goto done;
     }
 
-    char work_dir[AS_PATH_MAX + 64];
-    snprintf(work_dir, sizeof(work_dir), "%s/rst_%s_%s.XXXXXX", tmp_root, user, tid);
-    if (!mkdtemp(work_dir)) {
+    snprintf(w->work_dir, sizeof(w->work_dir), "%s/rst_%s_%s.XXXXXX", w->tmp_root, user, tid);
+    if (!mkdtemp(w->work_dir)) {
+        w->work_dir[0] = '\0';
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao criar workspace temporario");
         goto done;
     }
 
-    char tar_path[AS_PATH_MAX + 96];
-    char stage_dir[AS_PATH_MAX + 96];
-    char rollback_dir[AS_PATH_MAX + 96];
-    snprintf(tar_path, sizeof(tar_path), "%s/download.tar", work_dir);
-    snprintf(stage_dir, sizeof(stage_dir), "%s/stage", work_dir);
-    snprintf(rollback_dir, sizeof(rollback_dir), "%s/rollback", work_dir);
+    snprintf(w->tar_path, sizeof(w->tar_path), "%s/download.tar", w->work_dir);
+    snprintf(w->stage_dir, sizeof(w->stage_dir), "%s/stage", w->work_dir);
+    snprintf(w->rollback_dir, sizeof(w->rollback_dir), "%s/rollback", w->work_dir);
 
     AutoSyncConfig cfg;
     get_cfg_copy(&cfg);
 
     char sha_hex[65] = "";
     int status = autosync_http_download_file_ex(
-        &cfg, tid, ver[0] ? ver : NULL, NULL, tar_path, sha_hex);
+        &cfg, tid, ver[0] ? ver : NULL, NULL, w->tar_path, sha_hex);
     if (status != 200) {
         char msg[128];
         if (status < 0) snprintf(msg, sizeof(msg), "Falha ao baixar save ou checksum SHA-256 invalido");
         else snprintf(msg, sizeof(msg), "Servidor Auto-Sync retornou HTTP %d", status);
         set_sync_status(0, "error", msg);
-        rm_rf_all(work_dir);
         send_error_json(client_fd, map_remote_http_status(status), status, msg);
         goto done;
     }
 
     /* Extract verbatim first so both decrypted saves and raw PFS containers succeed. */
-    if (autosync_tar_extract_dir(tar_path, stage_dir, NULL, AS_MAX_EXTRACT_FILE) != 0) {
+    if (autosync_tar_extract_dir(w->tar_path, w->stage_dir, NULL, AS_MAX_EXTRACT_FILE) != 0) {
         set_sync_status(0, "error", "Falha ao extrair arquivo TAR");
-        rm_rf_all(work_dir);
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao extrair arquivo TAR");
         goto done;
     }
 
     bool resigned = false;
+    bool psid_patched = false;
     bool is_decrypted = false;
     bool target_is_offline = false;
     uint64_t target_aid_u64 = 0;
-    AutoSyncSfoInfo stage_sfo_info;
-    memset(&stage_sfo_info, 0, sizeof(stage_sfo_info));
     bool has_stage_sfo_info = false;
-    char stage_sfo[AS_PATH_MAX + 128];
-    if (find_sfo_in_dir(stage_dir, stage_sfo, sizeof(stage_sfo)) == 0) {
+    int sfo_dirty = 0;
+
+    if (find_sfo_in_dir(w->stage_dir, w->stage_sfo, sizeof(w->stage_sfo)) == 0) {
         is_decrypted = true;
-        uint8_t *sfo_buf = NULL;
-        size_t sfo_sz = 0;
-        if (read_file_bounded(stage_sfo, &sfo_buf, &sfo_sz, AS_MAX_SFO_BYTES) != 0) {
-            rm_rf_all(work_dir);
+        if (read_file_bounded(w->stage_sfo, &sfo_buf, &sfo_sz, AS_MAX_SFO_BYTES) != 0) {
             send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao ler PARAM.SFO do save");
             goto done;
         }
-        if (autosync_sfo_parse(sfo_buf, sfo_sz, &stage_sfo_info) == 0) {
+        if (autosync_sfo_parse(sfo_buf, sfo_sz, &w->stage_sfo_info) == 0) {
             has_stage_sfo_info = true;
         }
 
         if (has_explicit_aid || auto_resign) {
             uint8_t old_aid_le[8];
             int has_old_aid = 0;
-            if (has_stage_sfo_info && stage_sfo_info.has_account_id) {
+            if (has_stage_sfo_info && w->stage_sfo_info.has_account_id) {
                 char norm_old[17];
-                if (parse_valid_aid_hex(stage_sfo_info.account_id_hex, old_aid_le, norm_old) == 0) {
+                if (parse_valid_aid_hex(w->stage_sfo_info.account_id_hex, old_aid_le, norm_old) == 0) {
                     has_old_aid = 1;
                 }
             }
@@ -1870,15 +2019,13 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
                 snprintf(new_aid_hex, sizeof(new_aid_hex), "%s", explicit_aid_hex);
                 have_new_aid = 1;
             } else {
-                int aid_rc = resolve_target_account_id(user, target_dir, new_aid_le, new_aid_hex, &target_is_offline);
+                int aid_rc = resolve_target_account_id(user, w->target_dir, new_aid_le, new_aid_hex, &target_is_offline);
                 if (aid_rc == 1 || aid_rc == 0) {
                     have_new_aid = 1;
                 }
             }
 
             if (!have_new_aid) {
-                free(sfo_buf);
-                rm_rf_all(work_dir);
                 set_sync_status(0, "error", "ACCOUNT_ID de destino indisponivel");
                 send_error_json(client_fd, "400 Bad Request", 0,
                                 "ACCOUNT_ID de destino indisponivel. Informe resign_aid ou desative auto_resign.");
@@ -1887,100 +2034,74 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
 
             target_aid_u64 = aid_le_to_u64(new_aid_le);
             if (autosync_sfo_patch_account_id(sfo_buf, sfo_sz, new_aid_hex) != 0) {
-                free(sfo_buf);
-                rm_rf_all(work_dir);
                 set_sync_status(0, "error", "Falha ao aplicar resign no PARAM.SFO");
                 send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao aplicar resign no PARAM.SFO");
                 goto done;
             }
             resigned = true;
+            sfo_dirty = 1;
 
             if (has_old_aid && !target_is_offline) {
-                if (autosync_resign_apply_game_rules(stage_dir, tid, old_aid_le, new_aid_le) != 0) {
-                    free(sfo_buf);
-                    rm_rf_all(work_dir);
+                if (autosync_resign_apply_game_rules(w->stage_dir, tid, old_aid_le, new_aid_le) != 0) {
                     set_sync_status(0, "error", "Falha nas regras pos-resign do jogo");
                     send_error_json(client_fd, "500 Internal Server Error", 0, "Falha nas regras pos-resign do jogo");
                     goto done;
                 }
             }
-        } else if (has_stage_sfo_info && stage_sfo_info.has_account_id) {
+
+            /* Update PARAMS->user_id and PARAMS->psid_hmac only when resign is enabled
+             * (cross-user restore requires auto_resign=1 or explicit resign_aid). */
+            int prc = autosync_sfo_patch_params_user_id(sfo_buf, sfo_sz, (uint32_t)target_uid_ul);
+            if (prc == 0) {
+                sfo_dirty = 1;
+                resigned = true;
+            } else if (prc < 0) {
+                set_sync_status(0, "error", "Falha ao atualizar user_id no PARAM.SFO");
+                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao atualizar user_id no PARAM.SFO");
+                goto done;
+            }
+
+            uint8_t open_psid[16];
+            if (ps4_pfs_get_open_psid(open_psid) == 0) {
+                int psrc = autosync_sfo_patch_params_psid(sfo_buf, sfo_sz, open_psid);
+                if (psrc == 0) {
+                    sfo_dirty = 1;
+                    psid_patched = true;
+                } else if (psrc < 0) {
+                    orbis_log_add("AUTOSYNC", "Aviso: falha ao aplicar PSID HMAC no PARAM.SFO de %s/%s", user, tid);
+                }
+            } else {
+                orbis_log_add("AUTOSYNC", "Aviso: OpenPSID indisponivel; PARAMS->psid_hmac nao foi atualizado para %s/%s", user, tid);
+            }
+        } else if (has_stage_sfo_info && w->stage_sfo_info.has_account_id) {
             uint8_t cur_le[8];
-            if (autosync_hex_to_aid_le(stage_sfo_info.account_id_hex, cur_le) == 0) {
+            if (autosync_hex_to_aid_le(w->stage_sfo_info.account_id_hex, cur_le) == 0) {
                 target_aid_u64 = aid_le_to_u64(cur_le);
                 target_is_offline = (target_aid_u64 == 0);
             }
         }
-
-        /* ALWAYS update PARAMS->user_id to match the destination local user (critical
-         * for cross-user restore like Usuario1 -> Usuario2 on the same console!) and
-         * refresh PARAMS->psid_hmac when the console's OpenPSID is available. */
-        {
-            char *uend = NULL;
-            errno = 0;
-            unsigned long target_uid_ul = strtoul(user, &uend, 16);
-            int sfo_dirty = resigned ? 1 : 0;
-            if (errno == 0 && uend && *uend == '\0' && target_uid_ul != 0) {
-                int prc = autosync_sfo_patch_params_user_id(sfo_buf, sfo_sz, (uint32_t)target_uid_ul);
-                if (prc == 0) {
-                    sfo_dirty = 1;
-                    resigned = true;
-                } else if (prc < 0) {
-                    free(sfo_buf);
-                    rm_rf_all(work_dir);
-                    set_sync_status(0, "error", "Falha ao atualizar user_id no PARAM.SFO");
-                    send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao atualizar user_id no PARAM.SFO");
-                    goto done;
-                }
-            }
-            uint8_t open_psid[16];
-            if (ps4_pfs_get_open_psid(open_psid) == 0) {
-                if (autosync_sfo_patch_params_psid(sfo_buf, sfo_sz, open_psid) == 0) {
-                    sfo_dirty = 1;
-                }
-            }
-            if (sfo_dirty && write_file_atomic(stage_sfo, sfo_buf, sfo_sz, 0775) != 0) {
-                free(sfo_buf);
-                rm_rf_all(work_dir);
-                set_sync_status(0, "error", "Falha ao gravar PARAM.SFO atualizado");
-                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar PARAM.SFO atualizado");
-                goto done;
-            }
-        }
-        free(sfo_buf);
     }
 
-    /* Preserve existing local non-empty sce_sys/keystone if stage lacks a valid non-empty one. */
     const char *restore_mode = "raw";
-    char effective_dir_name[32] = "";
     if (dir_name[0] != '\0') {
         snprintf(effective_dir_name, sizeof(effective_dir_name), "%s", dir_name);
-    } else if (has_stage_sfo_info && stage_sfo_info.savedata_dir[0] != '\0' &&
-               is_valid_save_dir_name(stage_sfo_info.savedata_dir)) {
-        snprintf(effective_dir_name, sizeof(effective_dir_name), "%s", stage_sfo_info.savedata_dir);
+    } else if (has_stage_sfo_info && w->stage_sfo_info.savedata_dir[0] != '\0' &&
+               is_valid_save_dir_name(w->stage_sfo_info.savedata_dir)) {
+        snprintf(effective_dir_name, sizeof(effective_dir_name), "%s", w->stage_sfo_info.savedata_dir);
     } else {
         snprintf(effective_dir_name, sizeof(effective_dir_name), "%s", tid);
     }
 
-    /* 1. Native PFS restore directly inside OrbisMgr.elf (no external helper needed). */
-    char pfs_mount_path[AS_PATH_MAX] = "";
-    int pfs_handle = 0;
-    bool used_pfs_restore = false;
-    bool created_pfs_slot = false;
+    /* Compute PFS sizing and patch SAVEDATA_DIRECTORY / SAVEDATA_BLOCKS in SFO if changed. */
     uint64_t pfs_blocks = 96ULL;
     uint64_t pfs_free_blocks = 0ULL;
-    if (is_decrypted && pfs_avail) {
-        if (ps4_pfs_slot_exists(user, tid, effective_dir_name) && !force) {
-            rm_rf_all(work_dir);
-            send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
-            goto done;
-        }
-
-        unsigned long long est_bytes = 0;
-        (void)dir_total_bytes(stage_dir, 0, &est_bytes);
+    unsigned long long est_bytes = 0;
+    if (is_decrypted) {
+        (void)dir_total_bytes(w->stage_dir, 0, &est_bytes);
         unsigned long long calc_blocks = (est_bytes + 32767ULL) / 32768ULL + 16ULL;
-        if (has_stage_sfo_info && stage_sfo_info.has_savedata_blocks && stage_sfo_info.savedata_blocks > 0) {
-            pfs_blocks = stage_sfo_info.savedata_blocks;
+        if (has_stage_sfo_info && w->stage_sfo_info.has_savedata_blocks &&
+            w->stage_sfo_info.savedata_blocks > 0) {
+            pfs_blocks = w->stage_sfo_info.savedata_blocks;
             if (pfs_blocks < calc_blocks) pfs_blocks = calc_blocks;
         } else {
             pfs_blocks = calc_blocks;
@@ -1990,155 +2111,332 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
         unsigned long long used_blocks = (est_bytes + 32767ULL) / 32768ULL;
         pfs_free_blocks = (pfs_blocks > used_blocks) ? (pfs_blocks - used_blocks) : 0ULL;
 
-        if (!ps4_pfs_slot_exists(user, tid, effective_dir_name)) {
+        if (sfo_buf && has_stage_sfo_info) {
+            if (strcmp(w->stage_sfo_info.savedata_dir, effective_dir_name) != 0) {
+                int drc = autosync_sfo_patch_savedata_dir(sfo_buf, sfo_sz, effective_dir_name);
+                if (drc == 0) {
+                    sfo_dirty = 1;
+                } else if (drc < 0) {
+                    orbis_log_add("AUTOSYNC", "Aviso: falha ao atualizar SAVEDATA_DIRECTORY para '%s'", effective_dir_name);
+                }
+            }
+            if (w->stage_sfo_info.has_savedata_blocks && w->stage_sfo_info.savedata_blocks != pfs_blocks) {
+                int brc = autosync_sfo_patch_savedata_blocks(sfo_buf, sfo_sz, pfs_blocks);
+                if (brc == 0) {
+                    sfo_dirty = 1;
+                } else if (brc < 0) {
+                    orbis_log_add("AUTOSYNC", "Aviso: falha ao atualizar SAVEDATA_BLOCKS para %llu",
+                                  (unsigned long long)pfs_blocks);
+                }
+            }
+        }
+        if (sfo_buf && sfo_dirty) {
+            if (write_file_atomic(w->stage_sfo, sfo_buf, sfo_sz, 0775) != 0) {
+                set_sync_status(0, "error", "Falha ao gravar PARAM.SFO atualizado");
+                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar PARAM.SFO atualizado");
+                goto done;
+            }
+        }
+    }
+    free(sfo_buf);
+    sfo_buf = NULL;
+
+    /* Deferred overwrite check when dir_name was omitted or archive is raw under PFS host. */
+    if (!force && pfs_avail) {
+        if (is_decrypted) {
+            if (ps4_pfs_slot_exists(user, tid, effective_dir_name)) {
+                send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
+                goto done;
+            }
+        } else if (target_exists) {
+            send_error_json(client_fd, "409 Conflict", -2, "Save local ja existe. Confirme para sobrescrever.");
+            goto done;
+        }
+    }
+
+    /* Recheck active title right before mutating local saves/PFS. */
+    if (!force && is_title_running(tid)) {
+        send_error_json(client_fd, "409 Conflict", -3, "Jogo em execucao");
+        goto done;
+    }
+
+    /* 1. Native PFS restore directly inside OrbisMgr.elf (no external helper needed). */
+    bool used_pfs_restore = false;
+    bool using_replace_slot = false;
+    if (is_decrypted && pfs_avail) {
+        int slot_exists = ps4_pfs_slot_exists(user, tid, effective_dir_name);
+        if (slot_exists) {
+            uint64_t existing_bytes = 0;
+            uint64_t needed_bytes = pfs_blocks * 32768ULL;
+            if (ps4_pfs_slot_size_bytes(user, tid, effective_dir_name, &existing_bytes) != 0 ||
+                existing_bytes < needed_bytes) {
+                /* Existing slot is too small: preserve keystone from old slot (ro),
+                 * build a brand-new staging slot with required size, then atomically replace. */
+                char ro_mnt[AS_PATH_MAX];
+                int ro_handle = 0;
+                if (ps4_pfs_mount(user, tid, effective_dir_name, true,
+                                  ro_mnt, sizeof(ro_mnt), &ro_handle) == 0) {
+                    int krc = preserve_local_keystone(ro_mnt, w);
+                    (void)ps4_pfs_umount(ro_mnt, ro_handle, false);
+                    if (krc != 0) {
+                        set_sync_status(0, "error", "Falha ao preservar keystone local");
+                        send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
+                        goto done;
+                    }
+                }
+
+                unsigned int sseq = ++g_tmp_slot_seq;
+                snprintf(tmp_pfs_slot, sizeof(tmp_pfs_slot), "__rb_%u_%u",
+                         (unsigned)(getpid() & 0xFFFFu), sseq);
+                if (ps4_pfs_create_save(user, tid, tmp_pfs_slot, pfs_blocks) != 0) {
+                    tmp_pfs_slot[0] = '\0';
+                    set_sync_status(0, "error", "Falha ao criar slot temporario PFS para redimensionamento");
+                    send_error_json(client_fd, "500 Internal Server Error", 0,
+                                    "Falha ao criar slot temporario PFS para redimensionamento.");
+                    goto done;
+                }
+                using_replace_slot = true;
+                if (ps4_pfs_mount(user, tid, tmp_pfs_slot, false,
+                                  w->pfs_mount_path, sizeof(w->pfs_mount_path), &pfs_handle) != 0) {
+                    (void)ps4_pfs_delete_slot(user, tid, tmp_pfs_slot);
+                    tmp_pfs_slot[0] = '\0';
+                    set_sync_status(0, "error", "Falha ao montar slot temporario PFS");
+                    send_error_json(client_fd, "500 Internal Server Error", 0,
+                                    "Falha ao montar slot temporario PFS.");
+                    goto done;
+                }
+                pfs_mounted = true;
+                used_pfs_restore = true;
+                restore_mode = "decrypted";
+            } else {
+                if (ps4_pfs_mount(user, tid, effective_dir_name, false,
+                                  w->pfs_mount_path, sizeof(w->pfs_mount_path), &pfs_handle) != 0) {
+                    set_sync_status(0, "error", "Falha ao montar imagem PFS de destino (rw)");
+                    send_error_json(client_fd, "500 Internal Server Error", 0,
+                                    "Falha ao montar imagem PFS de destino para restauracao.");
+                    goto done;
+                }
+                pfs_mounted = true;
+                used_pfs_restore = true;
+                restore_mode = "decrypted";
+            }
+        } else {
             if (ps4_pfs_create_save(user, tid, effective_dir_name, pfs_blocks) != 0) {
-                rm_rf_all(work_dir);
                 set_sync_status(0, "error", "Falha ao criar imagem PFS do save no destino");
                 send_error_json(client_fd, "500 Internal Server Error", 0,
                                 "Falha ao criar imagem PFS do save no destino.");
                 goto done;
             }
             created_pfs_slot = true;
+            if (ps4_pfs_mount(user, tid, effective_dir_name, false,
+                              w->pfs_mount_path, sizeof(w->pfs_mount_path), &pfs_handle) != 0) {
+                (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+                created_pfs_slot = false;
+                set_sync_status(0, "error", "Falha ao montar imagem PFS de destino (rw)");
+                send_error_json(client_fd, "500 Internal Server Error", 0,
+                                "Falha ao montar imagem PFS de destino para restauracao.");
+                goto done;
+            }
+            pfs_mounted = true;
+            used_pfs_restore = true;
+            restore_mode = "decrypted";
         }
-
-        if (ps4_pfs_mount(user, tid, effective_dir_name, false,
-                          pfs_mount_path, sizeof(pfs_mount_path), &pfs_handle) != 0) {
-            rm_rf_all(work_dir);
-            set_sync_status(0, "error", "Falha ao montar imagem PFS de destino (rw)");
-            send_error_json(client_fd, "500 Internal Server Error", 0,
-                            "Falha ao montar imagem PFS de destino para restauracao.");
-            goto done;
-        }
-        used_pfs_restore = true;
-        restore_mode = "decrypted";
     }
 
     /* 2. Legacy fallback: if archive is decrypted and loopback helper is online. */
-    char helper_mp[32] = "";
-    char helper_mount_path[AS_PATH_MAX] = "";
     bool used_helper_restore = false;
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
+    char helper_mp[32] = "";
     if (!used_pfs_restore && is_decrypted && helper_ping(NULL, 0)) {
-        unsigned long long est_bytes = 0;
-        (void)dir_total_bytes(stage_dir, 0, &est_bytes);
         unsigned long long blocks = (est_bytes + 32767ULL) / 32768ULL + 16ULL;
         if (blocks < 96ULL) blocks = 96ULL;
         if (blocks > 32768ULL) blocks = 32768ULL;
 
         if (helper_mount(user, tid, effective_dir_name, "create", blocks,
                          helper_mp, sizeof(helper_mp),
-                         helper_mount_path, sizeof(helper_mount_path)) == 0) {
+                         w->helper_mount_path, sizeof(w->helper_mount_path)) == 0) {
             used_helper_restore = true;
             restore_mode = "decrypted";
         } else {
             orbis_log_add("AUTOSYNC", "Helper MOUNT falhou no restore %s/%s/%s; abortando restore descriptografado",
                           user, tid, effective_dir_name);
-            rm_rf_all(work_dir);
             set_sync_status(0, "error", "Helper de saves falhou ao montar destino");
             send_error_json(client_fd, "500 Internal Server Error", 0,
                             "Helper de saves falhou ao montar destino para restauracao descriptografada.");
             goto done;
         }
     }
+#endif
 
-    const char *commit_target = used_pfs_restore ? pfs_mount_path
-                                                 : (used_helper_restore ? helper_mount_path : target_dir);
+    const char *commit_target = used_pfs_restore ? w->pfs_mount_path
+                                                 : (used_helper_restore ? w->helper_mount_path : w->target_dir);
     struct stat commit_st;
     int commit_exists = (lstat(commit_target, &commit_st) == 0 && S_ISDIR(commit_st.st_mode));
 
-    if (commit_exists) {
-        char local_ks[AS_PATH_MAX + 64], stage_ks[AS_PATH_MAX + 128];
-        snprintf(local_ks, sizeof(local_ks), "%s/sce_sys/keystone", commit_target);
-        snprintf(stage_ks, sizeof(stage_ks), "%s/sce_sys/keystone", stage_dir);
-        struct stat lks_st, sks_st;
-        int lks_ok = (lstat(local_ks, &lks_st) == 0 && S_ISREG(lks_st.st_mode) && lks_st.st_size > 0);
-        int sks_stat_rc = lstat(stage_ks, &sks_st);
-        int sks_missing_or_empty = (sks_stat_rc != 0 || !S_ISREG(sks_st.st_mode) || sks_st.st_size == 0);
-        if (lks_ok && sks_missing_or_empty) {
-            char stage_sys[AS_PATH_MAX + 128];
-            snprintf(stage_sys, sizeof(stage_sys), "%s/sce_sys", stage_dir);
-            if (mkdir_p(stage_sys, 0755) != 0) {
-                if (used_pfs_restore) (void)ps4_pfs_umount(pfs_mount_path, pfs_handle, false);
-                if (used_helper_restore) helper_umount(helper_mp);
-                rm_rf_all(work_dir);
-                set_sync_status(0, "error", "Falha ao preservar keystone local");
-                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
-                goto done;
+    if (commit_exists && !using_replace_slot) {
+        if (preserve_local_keystone(commit_target, w) != 0) {
+            if (pfs_mounted) {
+                (void)ps4_pfs_umount(w->pfs_mount_path, pfs_handle, false);
+                pfs_mounted = false;
             }
-            if (sks_stat_rc == 0 && !S_ISREG(sks_st.st_mode)) {
-                rm_rf_all(stage_ks);
+            if (created_pfs_slot) {
+                (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+                created_pfs_slot = false;
             }
-            if (copy_file_checked(local_ks, stage_ks, 0644) != 0) {
-                if (used_pfs_restore) (void)ps4_pfs_umount(pfs_mount_path, pfs_handle, false);
-                if (used_helper_restore) helper_umount(helper_mp);
-                rm_rf_all(work_dir);
-                set_sync_status(0, "error", "Falha ao preservar keystone local");
-                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
-                goto done;
-            }
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
+            if (used_helper_restore) helper_umount(helper_mp);
+#endif
+            set_sync_status(0, "error", "Falha ao preservar keystone local");
+            send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao preservar keystone local");
+            goto done;
         }
     }
 
     if (used_pfs_restore || used_helper_restore) {
-        const char *dst_mount = used_pfs_restore ? pfs_mount_path : helper_mount_path;
-        /* Copy decrypted payload into mounted save point and preserve sce_sys/keystone. */
-        if (copy_dir_checked(stage_dir, dst_mount, 0) != 0) {
-            if (used_pfs_restore) (void)ps4_pfs_umount(pfs_mount_path, pfs_handle, false);
-            if (used_helper_restore) helper_umount(helper_mp);
-            rm_rf_all(work_dir);
-            set_sync_status(0, "error", "Falha ao gravar arquivos no save montado");
-            send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar arquivos no save montado");
-            goto done;
-        }
-        (void)fsync_dir_path(dst_mount);
-        if (used_pfs_restore) {
-            if (ps4_pfs_umount(pfs_mount_path, pfs_handle, true) != 0) {
-                rm_rf_all(work_dir);
-                set_sync_status(0, "error", "Falha ao desmontar imagem PFS apos gravacao");
-                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao desmontar imagem PFS apos gravacao");
+        const char *dst_mount = used_pfs_restore ? w->pfs_mount_path : w->helper_mount_path;
+        bool need_overwrite_rollback = (used_pfs_restore && !created_pfs_slot && !using_replace_slot);
+
+        if (need_overwrite_rollback) {
+            if (copy_dir_checked(dst_mount, w->rollback_dir, 0) != 0) {
+                (void)ps4_pfs_umount(w->pfs_mount_path, pfs_handle, false);
+                pfs_mounted = false;
+                set_sync_status(0, "error", "Falha ao criar backup de rollback do slot PFS");
+                send_error_json(client_fd, "500 Internal Server Error", 0,
+                                "Falha ao criar backup de rollback do slot PFS");
+                goto done;
+            }
+            if (rm_rf_contents(dst_mount, 0) != 0 || copy_dir_checked(w->stage_dir, dst_mount, 0) != 0) {
+                int rb_rm = rm_rf_contents(dst_mount, 0);
+                int rb_cp = copy_dir_checked(w->rollback_dir, dst_mount, 0);
+                (void)fsync_dir_path(dst_mount);
+                (void)ps4_pfs_umount(w->pfs_mount_path, pfs_handle, (rb_rm == 0 && rb_cp == 0));
+                pfs_mounted = false;
+                if (rb_rm != 0 || rb_cp != 0) {
+                    keep_rollback = true;
+                    char rb_msg[AS_PATH_MAX + 160];
+                    snprintf(rb_msg, sizeof(rb_msg),
+                             "ERRO CRITICO: rollback PFS falhou; backup preservado em %s", w->rollback_dir);
+                    orbis_log_add("AUTOSYNC", "%s (rm=%d cp=%d)", rb_msg, rb_rm, rb_cp);
+                    set_sync_status(0, "error", "Falha no rollback PFS; backup preservado");
+                    send_error_json(client_fd, "500 Internal Server Error", 0, rb_msg);
+                    goto done;
+                }
+                set_sync_status(0, "error", "Falha ao gravar save no slot PFS; rollback executado");
+                send_error_json(client_fd, "500 Internal Server Error", 0,
+                                "Falha ao gravar save no slot PFS; rollback executado");
+                goto done;
+            }
+        } else {
+            if (copy_dir_checked(w->stage_dir, dst_mount, 0) != 0) {
+                if (pfs_mounted) {
+                    (void)ps4_pfs_umount(w->pfs_mount_path, pfs_handle, false);
+                    pfs_mounted = false;
+                }
+                if (using_replace_slot && tmp_pfs_slot[0] != '\0') {
+                    (void)ps4_pfs_delete_slot(user, tid, tmp_pfs_slot);
+                    tmp_pfs_slot[0] = '\0';
+                }
+                if (created_pfs_slot) {
+                    (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+                    created_pfs_slot = false;
+                }
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
+                if (used_helper_restore) helper_umount(helper_mp);
+#endif
+                set_sync_status(0, "error", "Falha ao gravar arquivos no save montado");
+                send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar arquivos no save montado");
                 goto done;
             }
         }
+
+        (void)fsync_dir_path(dst_mount);
+        if (used_pfs_restore) {
+            if (ps4_pfs_umount(w->pfs_mount_path, pfs_handle, true) != 0) {
+                pfs_mounted = false;
+                if (using_replace_slot && tmp_pfs_slot[0] != '\0') {
+                    (void)ps4_pfs_delete_slot(user, tid, tmp_pfs_slot);
+                    tmp_pfs_slot[0] = '\0';
+                }
+                if (created_pfs_slot) {
+                    (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+                    created_pfs_slot = false;
+                }
+                set_sync_status(0, "error", "Falha ao desmontar imagem PFS apos gravacao");
+                send_error_json(client_fd, "500 Internal Server Error", 0,
+                                "Falha ao desmontar imagem PFS apos gravacao");
+                goto done;
+            }
+            pfs_mounted = false;
+
+            if (using_replace_slot && tmp_pfs_slot[0] != '\0') {
+                if (ps4_pfs_replace_slot(user, tid, tmp_pfs_slot, effective_dir_name) != 0) {
+                    (void)ps4_pfs_delete_slot(user, tid, tmp_pfs_slot);
+                    tmp_pfs_slot[0] = '\0';
+                    set_sync_status(0, "error", "Falha ao substituir slot PFS redimensionado");
+                    send_error_json(client_fd, "500 Internal Server Error", 0,
+                                    "Falha ao substituir slot PFS redimensionado");
+                    goto done;
+                }
+                tmp_pfs_slot[0] = '\0';
+            }
+        }
+#ifdef ORBIS_ENABLE_LEGACY_HELPER
         if (used_helper_restore) helper_umount(helper_mp);
+#endif
 
         bool db_updated = false;
         if (used_pfs_restore) {
-            const char *mt = (has_stage_sfo_info && stage_sfo_info.maintitle[0]) ? stage_sfo_info.maintitle
-                           : ((has_stage_sfo_info && stage_sfo_info.title[0]) ? stage_sfo_info.title : tid);
-            const char *st = has_stage_sfo_info ? stage_sfo_info.subtitle : "";
-            const char *dt = has_stage_sfo_info ? stage_sfo_info.detail : "";
+            const char *mt = (has_stage_sfo_info && w->stage_sfo_info.maintitle[0]) ? w->stage_sfo_info.maintitle
+                           : ((has_stage_sfo_info && w->stage_sfo_info.title[0]) ? w->stage_sfo_info.title : tid);
+            const char *st = has_stage_sfo_info ? w->stage_sfo_info.subtitle : "";
+            const char *dt = has_stage_sfo_info ? w->stage_sfo_info.detail : "";
+            uint32_t user_param = (has_stage_sfo_info && w->stage_sfo_info.has_savedata_list_param)
+                                      ? w->stage_sfo_info.savedata_list_param
+                                      : 0u;
             if (ps4_pfs_upsert_savedata_db(user, tid, effective_dir_name,
                                            mt, st, dt, pfs_blocks, pfs_free_blocks,
-                                           target_aid_u64) == 0) {
+                                           target_aid_u64, user_param) == 0) {
                 db_updated = true;
             } else {
-                orbis_log_add("AUTOSYNC", "Aviso: falha ao atualizar savedata.db para %s/%s/%s (created=%d)",
+                orbis_log_add("AUTOSYNC", "Falha ao atualizar savedata.db para %s/%s/%s (created=%d)",
                               user, tid, effective_dir_name, created_pfs_slot ? 1 : 0);
+                if (created_pfs_slot) {
+                    (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+                    created_pfs_slot = false;
+                    set_sync_status(0, "error", "Falha ao registrar save no savedata.db; slot removido");
+                    send_error_json(client_fd, "500 Internal Server Error", 0,
+                                    "Falha ao registrar save no savedata.db; slot temporario removido");
+                    goto done;
+                }
             }
         }
 
-        rm_rf_all(work_dir);
-
+        created_pfs_slot = false;
         set_sync_status(1, "restored", NULL);
-        orbis_log_add("AUTOSYNC", "Restore descriptografado OK: %s (%s/%s) mode=%s resigned=%s offline=%s db=%s",
+        orbis_log_add("AUTOSYNC",
+                      "Restore descriptografado OK: %s (%s/%s) mode=%s resigned=%s psid_patched=%s offline=%s db=%s",
                       tid, user, effective_dir_name,
                       used_pfs_restore ? "pfs_native" : "helper",
                       resigned ? "true" : "false",
+                      psid_patched ? "true" : "false",
                       target_is_offline ? "true" : "false",
                       db_updated ? "true" : "false");
         char hmsg[128];
         snprintf(hmsg, sizeof(hmsg), "Auto-Sync: save restaurado (%s)", tid);
         orbis_notify(hmsg);
 
-        char esc_tid[32], esc_user[32], esc_dir[64], resp[640];
+        char esc_tid[32], esc_user[32], esc_dir[64], resp[672];
         json_escape(tid, esc_tid, sizeof(esc_tid));
         json_escape(user, esc_user, sizeof(esc_user));
         json_escape(effective_dir_name, esc_dir, sizeof(esc_dir));
         snprintf(
             resp, sizeof(resp),
             "{\"ok\":true,\"title_id\":\"%s\",\"user\":\"%s\",\"dir_name\":\"%s\","
-            "\"mode\":\"%s\",\"sha256\":\"%s\",\"resigned\":%s,\"offline\":%s,\"db_updated\":%s}",
+            "\"mode\":\"%s\",\"sha256\":\"%s\",\"resigned\":%s,\"psid_patched\":%s,"
+            "\"offline\":%s,\"db_updated\":%s}",
             esc_tid, esc_user, esc_dir, restore_mode, sha_hex,
             resigned ? "true" : "false",
+            psid_patched ? "true" : "false",
             target_is_offline ? "true" : "false",
             db_updated ? "true" : "false");
         send_http_json(client_fd, "200 OK", resp);
@@ -2146,41 +2444,37 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     }
 
     /* Commit stage_dir -> target_dir with free-space check, backup & rollback. */
-    char parent_dir[AS_PATH_MAX];
-    as_savedata_parent(user, parent_dir, sizeof(parent_dir));
-    if (mkdir_p(parent_dir, 0755) != 0) {
-        rm_rf_all(work_dir);
+    as_savedata_parent(user, w->parent_dir, sizeof(w->parent_dir));
+    if (mkdir_p(w->parent_dir, 0755) != 0) {
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao criar pasta savedata");
         goto done;
     }
 
     unsigned long long stage_bytes = 0;
     unsigned long long target_bytes = 0;
-    if (dir_total_bytes(stage_dir, 0, &stage_bytes) != 0 ||
-        (target_exists && dir_total_bytes(target_dir, 0, &target_bytes) != 0)) {
-        rm_rf_all(work_dir);
+    if (dir_total_bytes(w->stage_dir, 0, &stage_bytes) != 0 ||
+        (target_exists && dir_total_bytes(w->target_dir, 0, &target_bytes) != 0)) {
         set_sync_status(0, "error", "Falha ao calcular tamanho do save");
         send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao calcular tamanho do save");
         goto done;
     }
 
     struct stat work_st, parent_st;
-    bool same_fs = (stat(work_dir, &work_st) == 0 && stat(parent_dir, &parent_st) == 0 &&
+    bool same_fs = (stat(w->work_dir, &work_st) == 0 && stat(w->parent_dir, &parent_st) == 0 &&
                     work_st.st_dev == parent_st.st_dev);
     bool space_ok = true;
     if (same_fs) {
         if (stage_bytes > UINT64_MAX - target_bytes ||
-            !has_free_space(work_dir, stage_bytes + target_bytes)) {
+            !has_free_space(w->work_dir, stage_bytes + target_bytes)) {
             space_ok = false;
         }
     } else {
-        if ((target_exists && !has_free_space(work_dir, target_bytes)) ||
-            !has_free_space(parent_dir, stage_bytes)) {
+        if ((target_exists && !has_free_space(w->work_dir, target_bytes)) ||
+            !has_free_space(w->parent_dir, stage_bytes)) {
             space_ok = false;
         }
     }
     if (!space_ok) {
-        rm_rf_all(work_dir);
         set_sync_status(0, "error", "Espaco em disco insuficiente para restaurar save");
         orbis_log_add("AUTOSYNC", "Restore abortado por falta de espaco: %s (%s) stage=%llu target=%llu",
                       tid, user, stage_bytes, target_bytes);
@@ -2190,19 +2484,19 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
     }
 
     if (target_exists) {
-        if (copy_dir_checked(target_dir, rollback_dir, 0) != 0) {
-            rm_rf_all(work_dir);
+        if (copy_dir_checked(w->target_dir, w->rollback_dir, 0) != 0) {
             set_sync_status(0, "error", "Falha ao criar backup de rollback");
             send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao criar backup de rollback");
             goto done;
         }
-        if (rm_rf_contents(target_dir, 0) != 0 || copy_dir_checked(stage_dir, target_dir, 0) != 0) {
-            int rb_rm = rm_rf_contents(target_dir, 0);
-            int rb_cp = copy_dir_checked(rollback_dir, target_dir, 0);
+        if (rm_rf_contents(w->target_dir, 0) != 0 || copy_dir_checked(w->stage_dir, w->target_dir, 0) != 0) {
+            int rb_rm = rm_rf_contents(w->target_dir, 0);
+            int rb_cp = copy_dir_checked(w->rollback_dir, w->target_dir, 0);
             if (rb_rm != 0 || rb_cp != 0) {
+                keep_rollback = true;
                 char rb_msg[AS_PATH_MAX + 160];
                 snprintf(rb_msg, sizeof(rb_msg),
-                         "ERRO CRITICO: rollback falhou; backup preservado em %s", rollback_dir);
+                         "ERRO CRITICO: rollback falhou; backup preservado em %s", w->rollback_dir);
                 orbis_log_add("AUTOSYNC", "%s (rm=%d cp=%d)", rb_msg, rb_rm, rb_cp);
                 char notify_msg[128];
                 snprintf(notify_msg, sizeof(notify_msg),
@@ -2215,7 +2509,7 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
                     char esc_msg[AS_PATH_MAX + 256];
                     char esc_path[AS_PATH_MAX + 192];
                     json_escape(rb_msg, esc_msg, sizeof(esc_msg));
-                    json_escape(rollback_dir, esc_path, sizeof(esc_path));
+                    json_escape(w->rollback_dir, esc_path, sizeof(esc_path));
                     sb_appendf(&sb,
                                "{\"ok\":false,\"error\":\"%s\",\"rollback_path\":\"%s\"}",
                                esc_msg, esc_path);
@@ -2230,42 +2524,58 @@ void autosync_handle_restore(int client_fd, const char *req, const char *body) {
                 }
                 goto done;
             }
-            rm_rf_all(work_dir);
             set_sync_status(0, "error", "Falha ao gravar save; rollback executado");
             send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar save; rollback executado");
             goto done;
         }
     } else {
-        if (mkdir_p(target_dir, 0755) != 0 || copy_dir_checked(stage_dir, target_dir, 0) != 0) {
-            (void)rm_rf_contents(target_dir, 0);
-            (void)rmdir(target_dir);
-            rm_rf_all(work_dir);
+        if (mkdir_p(w->target_dir, 0755) != 0 || copy_dir_checked(w->stage_dir, w->target_dir, 0) != 0) {
+            (void)rm_rf_contents(w->target_dir, 0);
+            (void)rmdir(w->target_dir);
             set_sync_status(0, "error", "Falha ao gravar save restaurado");
             send_error_json(client_fd, "500 Internal Server Error", 0, "Falha ao gravar save restaurado");
             goto done;
         }
     }
 
-    (void)fsync_dir_path(target_dir);
-    rm_rf_all(work_dir);
+    (void)fsync_dir_path(w->target_dir);
 
     set_sync_status(1, "restored", NULL);
-    orbis_log_add("AUTOSYNC", "Restore OK: %s (%s) resigned=%s",
-                  tid, user, resigned ? "true" : "false");
+    orbis_log_add("AUTOSYNC", "Restore OK: %s (%s) resigned=%s psid_patched=%s",
+                  tid, user, resigned ? "true" : "false", psid_patched ? "true" : "false");
     char msg[128];
     snprintf(msg, sizeof(msg), "Auto-Sync: save restaurado (%s)", tid);
     orbis_notify(msg);
 
-    char esc_tid[32], esc_user[32], resp[512];
+    char esc_tid[32], esc_user[32], resp[544];
     json_escape(tid, esc_tid, sizeof(esc_tid));
     json_escape(user, esc_user, sizeof(esc_user));
     snprintf(
         resp, sizeof(resp),
-        "{\"ok\":true,\"title_id\":\"%s\",\"user\":\"%s\",\"sha256\":\"%s\",\"resigned\":%s}",
-        esc_tid, esc_user, sha_hex, resigned ? "true" : "false");
+        "{\"ok\":true,\"title_id\":\"%s\",\"user\":\"%s\",\"sha256\":\"%s\","
+        "\"resigned\":%s,\"psid_patched\":%s}",
+        esc_tid, esc_user, sha_hex,
+        resigned ? "true" : "false",
+        psid_patched ? "true" : "false");
     send_http_json(client_fd, "200 OK", resp);
 
 done:
+    if (pfs_mounted && w) {
+        (void)ps4_pfs_umount(w->pfs_mount_path, pfs_handle, false);
+    }
+    if (tmp_pfs_slot[0] != '\0') {
+        (void)ps4_pfs_delete_slot(user, tid, tmp_pfs_slot);
+    }
+    if (created_pfs_slot) {
+        (void)ps4_pfs_delete_slot(user, tid, effective_dir_name);
+    }
+    free(sfo_buf);
+    if (w) {
+        if (w->work_dir[0] != '\0' && !keep_rollback) {
+            rm_rf_all(w->work_dir);
+        }
+        free(w);
+    }
     pthread_mutex_unlock(&g_io_lock);
 }
 
@@ -2306,6 +2616,27 @@ int autosync_backup_title_all_users(const char *title_id) {
         unsigned long long bytes = 0;
         bool decrypted = false;
         int http_status = 0;
+
+        if (ps4_pfs_is_available()) {
+            char slots[PS4_PFS_MAX_SLOTS][32];
+            int scount = 0;
+            if (ps4_pfs_list_slots(ent->d_name, title_id, slots, PS4_PFS_MAX_SLOTS, &scount) == 0 &&
+                scount > 0) {
+                for (int i = 0; i < scount; i++) {
+                    if (strncmp(slots[i], "sce_bu_", 7) == 0) continue;
+                    if (do_backup_save(ent->d_name, title_id, slots[i], sha_hex, sizeof(sha_hex),
+                                       &bytes, &decrypted, &http_status, used_dir, sizeof(used_dir),
+                                       err, sizeof(err)) == 0) {
+                        uploaded++;
+                    } else if (err[0] != '\0') {
+                        orbis_log_add("AUTOSYNC", "Auto-backup falhou %s (%s/%s): %s",
+                                      title_id, ent->d_name, slots[i], err);
+                    }
+                }
+                continue;
+            }
+        }
+
         if (do_backup_save(ent->d_name, title_id, NULL, sha_hex, sizeof(sha_hex),
                            &bytes, &decrypted, &http_status, used_dir, sizeof(used_dir),
                            err, sizeof(err)) == 0) {

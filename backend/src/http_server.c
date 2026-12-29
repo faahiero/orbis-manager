@@ -16,6 +16,7 @@
 #include <sys/time.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,9 +24,54 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BACKLOG     16
-#define BUF_SIZE    8192
-#define MAX_WORKERS 8
+#define BACKLOG         16
+#define BUF_SIZE        8192
+#define MAX_WORKERS     8
+#define THREAD_STACK_SZ (512 * 1024)
+
+#ifdef HOST_SIM
+extern int orbis_shutdown_requested(void);
+#else
+static int orbis_shutdown_requested(void) { return 0; }
+#endif
+
+static int spawn_detached_thread(void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    pthread_attr_setstacksize(&attr, THREAD_STACK_SZ);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+static int parse_strict_int(const char *s, int min_v, int max_v, int *out) {
+    if (!s || s[0] == '\0' || !out) return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    errno = 0;
+    char *endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (errno == ERANGE || !endp || *endp != '\0') return -1;
+    if (v < min_v || v > max_v) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_strict_bool(const char *s, int *out) {
+    if (!s || !out) return -1;
+    if (s[0] == '0' && s[1] == '\0') { *out = 0; return 0; }
+    if (s[0] == '1' && s[1] == '\0') { *out = 1; return 0; }
+    return -1;
+}
+
+static int is_valid_fan_mode(const char *mode) {
+    return mode && (strcmp(mode, "stock") == 0 || strcmp(mode, "silent") == 0 ||
+                    strcmp(mode, "balanced") == 0 || strcmp(mode, "cool") == 0 ||
+                    strcmp(mode, "manual") == 0);
+}
 
 static _Atomic int     g_running = 1;
 static int             g_server_fd = -1;
@@ -241,8 +287,61 @@ static int parse_url_authority(const char *url, int allow_path,
     return parse_authority(after_scheme, (size_t)(end - after_scheme), host_out, host_cap, port_out, default_port);
 }
 
+/* Validate Host header against allowlist (DNS-rebinding defense).
+ * Returns 1 if valid, 0 if missing, malformed, duplicate, or disallowed. */
+static int validate_host_header(const char *req, const char *hdr_end) {
+    const char *p = strstr(req, "\r\n");
+    if (!p || p > hdr_end) return 0;
+    p += 2;
+
+    int has_host = 0;
+    char host_val[256] = {0};
+
+    while (p < hdr_end) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol > hdr_end) eol = hdr_end;
+        size_t line_len = (size_t)(eol - p);
+
+        if (line_len >= 5 && strncasecmp(p, "Host:", 5) == 0) {
+            if (has_host) return 0;
+            has_host = 1;
+            const char *v = p + 5;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t len = (size_t)(vend - v);
+            if (len == 0 || len >= sizeof(host_val)) return 0;
+            memcpy(host_val, v, len);
+            host_val[len] = '\0';
+        }
+        p = (eol < hdr_end) ? (eol + 2) : hdr_end;
+    }
+
+    if (!has_host) return 0;
+
+    char req_host[256] = {0};
+    int req_port = 0;
+    if (parse_authority(host_val, strlen(host_val), req_host, sizeof(req_host), &req_port, 80) != 0) {
+        return 0;
+    }
+
+    if (strcasecmp(req_host, "localhost") == 0 ||
+        strcmp(req_host, "127.0.0.1") == 0 ||
+        strcmp(req_host, "::1") == 0) {
+        return 1;
+    }
+
+    char local_ip[64] = {0};
+    sys_get_local_ip(local_ip, sizeof(local_ip));
+    if (local_ip[0] != '\0' && strcmp(local_ip, "0.0.0.0") != 0 &&
+        strcmp(req_host, local_ip) == 0) {
+        return 1;
+    }
+
+    return 0;
+}
+
 /* Same-origin CSRF check comparing Origin/Referer against Host (host + effective port).
- * Note: does not enforce a Host allowlist (no DNS-rebinding defense).
  * Returns 1 if valid, 0 if rejected. */
 static int validate_origin_headers(const char *req, const char *hdr_end) {
     const char *p = strstr(req, "\r\n");
@@ -458,6 +557,13 @@ static void handle_client(int client_fd) {
         return;
     }
 
+    /* Enforce Host header allowlist against DNS rebinding */
+    if (!validate_host_header(req, hdr_end)) {
+        send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Host invalido\"}");
+        free(req);
+        return;
+    }
+
     /* Validate Origin/Referer/Host for state-changing POST endpoints */
     if (strncmp(req, "POST ", 5) == 0) {
         if (!validate_origin_headers(req, hdr_end)) {
@@ -628,8 +734,14 @@ static void handle_client(int client_fd) {
             return;
         }
         char en[8] = {0};
-        extract_form_param(body_buf, "enabled", en, sizeof(en));
-        pkg_mgr_set_auto_delete(en[0] == '1');
+        int en_val = 0;
+        if (extract_form_param(body_buf, "enabled", en, sizeof(en)) != 0 ||
+            parse_strict_bool(en, &en_val) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Parametro enabled invalido (use 0 ou 1)\"}");
+            free(req);
+            return;
+        }
+        pkg_mgr_set_auto_delete(en_val);
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
         return;
@@ -659,10 +771,12 @@ static void handle_client(int client_fd) {
             return;
         }
         char name[128] = {0}, en[8] = {0};
-        extract_form_param(body_buf, "name", name, sizeof(name));
-        extract_form_param(body_buf, "enabled", en, sizeof(en));
-        if (name[0] == '\0' || plugins_set_enabled(name, en[0] == '1') != 0) {
-            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false}");
+        int en_val = 0;
+        if (extract_form_param(body_buf, "name", name, sizeof(name)) != 0 || name[0] == '\0' ||
+            extract_form_param(body_buf, "enabled", en, sizeof(en)) != 0 ||
+            parse_strict_bool(en, &en_val) != 0 ||
+            plugins_set_enabled(name, en_val) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Parametros invalidos\"}");
             free(req);
             return;
         }
@@ -678,10 +792,17 @@ static void handle_client(int client_fd) {
             return;
         }
         char en[8] = {0};
-        if (extract_form_param(body_buf, "enabled", en, sizeof(en)) != 0) {
-            extract_query_param(req, "enabled", en, sizeof(en));
+        int en_val = 0;
+        int got = extract_form_param(body_buf, "enabled", en, sizeof(en));
+        if (got != 0) {
+            got = extract_query_param(req, "enabled", en, sizeof(en));
         }
-        thermal_set_auto_backup(en[0] == '1');
+        if (got != 0 || parse_strict_bool(en, &en_val) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Parametro enabled invalido (use 0 ou 1)\"}");
+            free(req);
+            return;
+        }
+        thermal_set_auto_backup(en_val);
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
         return;
@@ -836,15 +957,31 @@ static void handle_client(int client_fd) {
             return;
         }
         char mode[32] = {0}, target[16] = {0}, alert[16] = {0};
-        extract_form_param(body_buf, "mode", mode, sizeof(mode));
-        extract_form_param(body_buf, "target", target, sizeof(target));
-        extract_form_param(body_buf, "alert", alert, sizeof(alert));
-        if (mode[0] == '\0' && target[0] == '\0' && alert[0] == '\0') {
+        int has_mode = (extract_form_param(body_buf, "mode", mode, sizeof(mode)) == 0 && mode[0] != '\0');
+        int has_target = (extract_form_param(body_buf, "target", target, sizeof(target)) == 0 && target[0] != '\0');
+        int has_alert = (extract_form_param(body_buf, "alert", alert, sizeof(alert)) == 0 && alert[0] != '\0');
+        if (!has_mode && !has_target && !has_alert) {
             send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Informe mode, target ou alert\"}");
             free(req);
             return;
         }
-        thermal_set_profile(mode[0] ? mode : NULL, target[0] ? atoi(target) : 0, alert[0] ? atoi(alert) : 0);
+        if (has_mode && !is_valid_fan_mode(mode)) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Modo termico invalido\"}");
+            free(req);
+            return;
+        }
+        int t_val = 0, a_val = 0;
+        if (has_target && parse_strict_int(target, 55, 79, &t_val) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Alvo termico invalido (55-79)\"}");
+            free(req);
+            return;
+        }
+        if (has_alert && parse_strict_int(alert, 60, 85, &a_val) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Alerta termico invalido (60-85)\"}");
+            free(req);
+            return;
+        }
+        thermal_set_profile(has_mode ? mode : NULL, t_val, a_val);
         send_http_json(client_fd, "200 OK", "{\"ok\":true}");
         free(req);
         return;
@@ -875,7 +1012,11 @@ static void handle_client(int client_fd) {
             return;
         }
         char list[1536] = {0};
-        extract_form_param(body_buf, "list", list, sizeof(list));
+        if (extract_form_param(body_buf, "list", list, sizeof(list)) != 0) {
+            send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Parametro list ausente\"}");
+            free(req);
+            return;
+        }
         if (autoload_save_list(list) != 0) {
             send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false}");
             free(req);
@@ -1069,7 +1210,7 @@ int http_server_run(void) {
 
     autoload_start_on_boot();
 
-    while (g_running) {
+    while (g_running && !orbis_shutdown_requested()) {
         pthread_mutex_lock(&g_worker_lock);
         int listen_fd = g_server_fd;
         pthread_mutex_unlock(&g_worker_lock);
@@ -1077,7 +1218,8 @@ int http_server_run(void) {
 
         int client_fd = accept(listen_fd, NULL, NULL);
         if (client_fd < 0) {
-            if (!g_running) break;
+            if (!g_running || orbis_shutdown_requested()) break;
+            if (errno == EINTR) continue;
             continue;
         }
 
@@ -1103,10 +1245,7 @@ int http_server_run(void) {
         }
         *fd_ptr = client_fd;
 
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, client_worker_fn, fd_ptr) == 0) {
-            pthread_detach(tid);
-        } else {
+        if (spawn_detached_thread(client_worker_fn, fd_ptr) != 0) {
             free(fd_ptr);
             pthread_mutex_lock(&g_worker_lock);
             g_active_workers--;

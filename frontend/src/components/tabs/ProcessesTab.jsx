@@ -18,8 +18,8 @@ export function ProcessesTab({ status }) {
         <table className="om-table">
           <thead><tr><th>PID</th><th>Nome</th><th>TitleID</th><th>RAM</th></tr></thead>
           <tbody>
-            {(status?.processes || []).map((p, i) => (
-              <tr key={i}><td className="mono">{p.pid}</td><td className="mono">{p.name}</td><td className="mono">{p.title_id}</td><td className="mono">{p.mem_mb.toFixed(1)} MiB</td></tr>
+            {(status?.processes || []).map((p) => (
+              <tr key={p.pid}><td className="mono">{p.pid}</td><td className="mono">{p.name}</td><td className="mono">{p.title_id}</td><td className="mono">{p.mem_mb.toFixed(1)} MiB</td></tr>
             ))}
           </tbody>
         </table>

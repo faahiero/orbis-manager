@@ -8,14 +8,39 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
-#define MAX_PAYLOADS   32
-#define MAX_INI_LINES  1024
+#define MAX_PAYLOADS    32
+#define MAX_INI_LINES   1024
+#define THREAD_STACK_SZ (512 * 1024)
+
+static int spawn_detached_thread(void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    pthread_attr_setstacksize(&attr, THREAD_STACK_SZ);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+static int is_safe_name_chars(const char *name) {
+    if (!name || name[0] == '\0' || name[0] == '.') return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        unsigned char c = *p;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
 
 #ifdef HOST_SIM
 #define PAYLOAD_DIR    "."
@@ -35,8 +60,8 @@ static int has_payload_ext(const char *name) {
 }
 
 static int valid_payload_name(const char *name) {
-    if (!name || name[0] == '\0') return 0;
-    if (strstr(name, "..") != NULL || strchr(name, '/') != NULL) return 0;
+    if (!is_safe_name_chars(name)) return 0;
+    if (strstr(name, "..") != NULL) return 0;
     return has_payload_ext(name);
 }
 
@@ -50,7 +75,7 @@ void payloads_append_json(strbuf_t *sb) {
     int added = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL && added < MAX_PAYLOADS) {
-        if (!has_payload_ext(ent->d_name)) continue;
+        if (!valid_payload_name(ent->d_name)) continue;
         char full[384];
         snprintf(full, sizeof(full), "%s/%s", PAYLOAD_DIR, ent->d_name);
         struct stat st;
@@ -124,7 +149,12 @@ int payloads_launch(const char *filename) {
         size_t sent = 0;
         while (sent < n) {
             ssize_t w = send(sock, chunk + sent, n - sent, 0);
-            if (w <= 0) {
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                err = 1;
+                break;
+            }
+            if (w == 0) {
                 err = 1;
                 break;
             }
@@ -183,26 +213,43 @@ int autoload_save_list(const char *csv_names) {
 #ifndef HOST_SIM
     mkdir(AUTOLOAD_DIR, 0755);
 #endif
-    FILE *fp = fopen(AUTOLOAD_FILE, "w");
+    char tmp_path[256];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.orbistmp", AUTOLOAD_FILE);
+    FILE *fp = fopen(tmp_path, "w");
     if (!fp) {
         pthread_mutex_unlock(&g_auto_lock);
         return -1;
     }
 
+    int write_err = 0;
     if (csv_names && csv_names[0] != '\0') {
         char copy[1536];
         snprintf(copy, sizeof(copy), "%s", csv_names);
         char *saveptr = NULL;
         char *tok = strtok_r(copy, ",", &saveptr);
         while (tok) {
-            while (*tok == ' ') tok++;
+            while (*tok == ' ' || *tok == '\t' || *tok == '\r' || *tok == '\n') tok++;
+            size_t tlen = strlen(tok);
+            while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t' ||
+                                tok[tlen - 1] == '\r' || tok[tlen - 1] == '\n')) {
+                tok[--tlen] = '\0';
+            }
             if (valid_payload_name(tok)) {
-                fprintf(fp, "%s\n", tok);
+                if (fprintf(fp, "%s\n", tok) < 0) {
+                    write_err = 1;
+                    break;
+                }
             }
             tok = strtok_r(NULL, ",", &saveptr);
         }
     }
-    fclose(fp);
+    if (fflush(fp) != 0) write_err = 1;
+    if (fclose(fp) != 0) write_err = 1;
+    if (write_err || rename(tmp_path, AUTOLOAD_FILE) != 0) {
+        unlink(tmp_path);
+        pthread_mutex_unlock(&g_auto_lock);
+        return -1;
+    }
     pthread_mutex_unlock(&g_auto_lock);
     orbis_log_add("AUTO", "Sequencia de Autoload salva");
     return 0;
@@ -262,9 +309,8 @@ void autoload_start_on_boot(void) {
     if (access(AUTOLOAD_FILE, R_OK) != 0) {
         return;
     }
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, autoload_boot_worker, NULL) == 0) {
-        pthread_detach(tid);
+    if (spawn_detached_thread(autoload_boot_worker, NULL) != 0) {
+        orbis_log_add("ERR", "Falha ao iniciar thread de autoload");
     }
 }
 
@@ -284,9 +330,18 @@ static int is_prx_file(const char *name) {
 }
 
 static int valid_prx_name(const char *name) {
-    if (!name || name[0] == '\0') return 0;
-    if (strstr(name, "..") != NULL || strchr(name, '/') != NULL) return 0;
+    if (!is_safe_name_chars(name)) return 0;
+    if (strstr(name, "..") != NULL) return 0;
     return is_prx_file(name);
+}
+
+static int is_default_section_line(const char *line) {
+    const char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncmp(s, "[default]", 9) != 0) return 0;
+    s += 9;
+    while (*s == ' ' || *s == '\t') s++;
+    return *s == '\0' || *s == '\r' || *s == '\n';
 }
 
 /* Exact basename match on an active (non-commented) plugins.ini line */
@@ -331,7 +386,7 @@ void plugins_append_json(strbuf_t *sb) {
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL && added < 32) {
-            if (!is_prx_file(ent->d_name)) continue;
+            if (!valid_prx_name(ent->d_name)) continue;
             int en = plugin_is_enabled_in_ini(ent->d_name);
             char esc[128];
             json_escape(ent->d_name, esc, sizeof(esc));
@@ -368,24 +423,42 @@ int plugins_set_enabled(const char *name, int enabled) {
     int cap = 0;
     int has_default = 0;
 
+    int read_err = 0;
     FILE *fp = fopen(GH_PLUGINS_INI, "r");
     if (fp) {
         char buf[256];
-        while (count < MAX_INI_LINES && fgets(buf, sizeof(buf), fp)) {
+        while (fgets(buf, sizeof(buf), fp)) {
+            if (count >= MAX_INI_LINES) {
+                read_err = 1;
+                break;
+            }
             if (count >= cap) {
                 int new_cap = cap ? cap * 2 : 64;
                 if (new_cap > MAX_INI_LINES) new_cap = MAX_INI_LINES;
                 char **grown = realloc(lines, (size_t)new_cap * sizeof(char *));
-                if (!grown) break;
+                if (!grown) {
+                    read_err = 1;
+                    break;
+                }
                 lines = grown;
                 cap = new_cap;
             }
             lines[count] = strdup(buf);
-            if (!lines[count]) break;
-            if (strncmp(buf, "[default]", 9) == 0) has_default = 1;
+            if (!lines[count]) {
+                read_err = 1;
+                break;
+            }
+            if (is_default_section_line(buf)) has_default = 1;
             count++;
         }
         fclose(fp);
+    }
+    if (read_err) {
+        for (int i = 0; i < count; i++) free(lines[i]);
+        free(lines);
+        pthread_mutex_unlock(&g_plug_lock);
+        orbis_log_add("ERR", "plugins.ini muito grande ou sem memoria; abortado sem truncar");
+        return -1;
     }
 
     char tmp_ini[256];
@@ -406,35 +479,41 @@ int plugins_set_enabled(const char *name, int enabled) {
 #endif
 
     int wrote = 0;
+    int last_ended_nl = 1;
     if (!has_default) {
-        fprintf(out, "[default]\n");
-        if (enabled) {
-            fprintf(out, "%s", target_line);
+        if (fprintf(out, "[default]\n") < 0) read_err = 1;
+        if (!read_err && enabled) {
+            if (fprintf(out, "%s", target_line) < 0) read_err = 1;
             wrote = 1;
         }
     }
 
-    int last_ended_nl = 1;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < count && !read_err; i++) {
         if (ini_line_matches_plugin(lines[i], name)) {
-            if (enabled && !wrote) {
-                if (!last_ended_nl) fputc('\n', out);
-                fprintf(out, "%s", target_line);
-                wrote = 1;
-                last_ended_nl = 1;
-            }
             continue;
         }
-        fputs(lines[i], out);
+        if (fputs(lines[i], out) == EOF) {
+            read_err = 1;
+            break;
+        }
         size_t l = strlen(lines[i]);
         last_ended_nl = (l > 0 && lines[i][l - 1] == '\n');
-    }
-    if (has_default && enabled && !wrote) {
-        if (!last_ended_nl) fputc('\n', out);
-        fprintf(out, "%s", target_line);
+
+        if (has_default && enabled && !wrote && is_default_section_line(lines[i])) {
+            if (!last_ended_nl && fputc('\n', out) == EOF) {
+                read_err = 1;
+                break;
+            }
+            if (fprintf(out, "%s", target_line) < 0) {
+                read_err = 1;
+                break;
+            }
+            wrote = 1;
+            last_ended_nl = 1;
+        }
     }
 
-    int flush_err = (fflush(out) != 0);
+    int flush_err = read_err || (fflush(out) != 0);
     int close_err = (fclose(out) != 0);
     int io_err = flush_err || close_err;
     for (int i = 0; i < count; i++) free(lines[i]);

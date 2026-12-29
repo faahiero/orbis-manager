@@ -4,12 +4,15 @@
 
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #define MAX_ENTRIES   256
@@ -97,6 +100,7 @@ static void normalize_root_path(char *root) {
         root[len + 1] = '\0';
     }
 }
+#endif
 
 /* Convert virtual path to full filesystem path for HOST_SIM */
 static void virtual_to_full_path(const char *path, char *out, size_t out_len) {
@@ -111,18 +115,6 @@ static void virtual_to_full_path(const char *path, char *out, size_t out_len) {
     snprintf(out, out_len, "%s", path);
 #endif
 }
-#else
-static int is_allowed_writable_prefix(const char *path) {
-    if (strncmp(path, "/data/", 6) == 0 && path[6] != '\0') return 1;
-    if (strncmp(path, "/user/", 6) == 0 && path[6] != '\0') return 1;
-    if (strncmp(path, "/mnt/usb", 8) == 0 &&
-        path[8] >= '0' && path[8] <= '7' &&
-        path[9] == '/' && path[10] != '\0') {
-        return 1;
-    }
-    return 0;
-}
-#endif
 
 static int is_safe_path(const char *path) {
     if (!path || path[0] == '\0') return 0;
@@ -256,27 +248,11 @@ static int is_writable_path(const char *path) {
         return 0;
     }
 
-    /* Don't allow writing directly to root directories */
+    /* Don't allow writing directly to / deleting root directories */
     char resolved[PATH_MAX];
-    if (realpath(path, resolved) == 0) {
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", path);
-        char *slash = strrchr(parent, '/');
-        if (slash) {
-            if (slash == parent) parent[1] = '\0';
-            else *slash = '\0';
-        } else {
-            snprintf(parent, sizeof(parent), ".");
-        }
-        if (realpath(parent, resolved) != 0) {
-            if (strcmp(resolved, "/data") == 0 || strcmp(resolved, "/user") == 0 ||
-                (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' && (resolved[9] == '\0' || resolved[9] == '/'))) {
-                return 0;
-            }
-        }
-    } else {
+    if (realpath(path, resolved) != NULL) {
         if (strcmp(resolved, "/data") == 0 || strcmp(resolved, "/user") == 0 ||
-            (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' && (resolved[9] == '\0' || resolved[9] == '/'))) {
+            (strncmp(resolved, "/mnt/usb", 8) == 0 && resolved[8] >= '0' && resolved[8] <= '7' && resolved[9] == '\0')) {
             return 0;
         }
     }
@@ -325,19 +301,52 @@ static const char *guess_mime(const char *path) {
     return "application/octet-stream";
 }
 
+/* Strictly parse Content-Length header.
+ * Returns >= 0 on success, -1 if absent, -2 if malformed/duplicate/Transfer-Encoding present. */
 static int64_t parse_content_length(const char *req, const char *hdr_end) {
-    const char *p = req;
+    if (!req || !hdr_end || hdr_end < req) return -2;
+    const char *real_end = strstr(req, "\r\n\r\n");
+    if (real_end && real_end < hdr_end) hdr_end = real_end;
+
+    const char *p = strstr(req, "\r\n");
+    if (!p || p > hdr_end) return -2;
+    p += 2;
+
+    int has_cl = 0;
+    int64_t value = -1;
     while (p < hdr_end) {
         const char *eol = strstr(p, "\r\n");
         if (!eol || eol > hdr_end) eol = hdr_end;
-        if ((size_t)(eol - p) > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+        size_t line_len = (size_t)(eol - p);
+        if (line_len >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
+            return -2;
+        }
+        if (line_len >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            if (has_cl) return -2;
             const char *v = p + 15;
             while (v < eol && (*v == ' ' || *v == '\t')) v++;
-            return (int64_t)strtoll(v, NULL, 10);
+            const char *vend = eol;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t nlen = (size_t)(vend - v);
+            char num[32];
+            if (nlen == 0 || nlen >= sizeof(num)) return -2;
+            memcpy(num, v, nlen);
+            num[nlen] = '\0';
+            for (size_t i = 0; i < nlen; i++) {
+                if (num[i] < '0' || num[i] > '9') return -2;
+            }
+            errno = 0;
+            char *endp = NULL;
+            unsigned long long parsed = strtoull(num, &endp, 10);
+            if (errno == ERANGE || !endp || *endp != '\0' || parsed > (unsigned long long)INT64_MAX) {
+                return -2;
+            }
+            value = (int64_t)parsed;
+            has_cl = 1;
         }
         p = (eol < hdr_end) ? (eol + 2) : hdr_end;
     }
-    return -1;
+    return has_cl ? value : -1;
 }
 
 static int send_all(int fd, const void *data, size_t len) {
@@ -345,7 +354,11 @@ static int send_all(int fd, const void *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) return -1;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
         sent += (size_t)n;
     }
     return 0;
@@ -405,35 +418,36 @@ void file_mgr_handle_list(int client_fd, const char *req) {
     char esc_path[512];
     json_escape(path, esc_path, sizeof(esc_path));
     if (sb_appendf(&sb, "{\"ok\":true,\"path\":\"%s\",\"entries\":[", esc_path) != 0) {
-        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
-        sb_free(&sb);
+        send_sb_json(client_fd, &sb);
         free(entries);
         return;
     }
+    size_t base_len = strlen(path);
     for (int i = 0; i < count; i++) {
-        char esc_name[256];
+        char entry_path[512];
+        if (base_len > 0 && path[base_len - 1] == '/') {
+            snprintf(entry_path, sizeof(entry_path), "%s%s", path, entries[i].name);
+        } else {
+            snprintf(entry_path, sizeof(entry_path), "%s/%s", path, entries[i].name);
+        }
+        char esc_name[256], esc_epath[1024];
         json_escape(entries[i].name, esc_name, sizeof(esc_name));
-        if (sb_appendf(&sb, "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%zu}",
-                   i > 0 ? "," : "", esc_name, entries[i].is_dir ? "true" : "false", entries[i].size) != 0) {
-            send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
-            sb_free(&sb);
+        json_escape(entry_path, esc_epath, sizeof(esc_epath));
+        if (sb_appendf(&sb, "%s{\"name\":\"%s\",\"path\":\"%s\",\"is_dir\":%s,\"size\":%zu}",
+                   i > 0 ? "," : "", esc_name, esc_epath,
+                   entries[i].is_dir ? "true" : "false", entries[i].size) != 0) {
+            send_sb_json(client_fd, &sb);
             free(entries);
             return;
         }
     }
     if (sb_appendf(&sb, "]}") != 0) {
-        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
-        sb_free(&sb);
+        send_sb_json(client_fd, &sb);
         free(entries);
         return;
     }
 
-    if (sb_check_oom(&sb) != 0) {
-        send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Sem memoria\"}");
-    } else {
-        send_http_bytes(client_fd, "200 OK", "application/json; charset=utf-8", NULL, sb.data, sb.len);
-    }
-    sb_free(&sb);
+    send_sb_json(client_fd, &sb);
     free(entries);
 }
 
@@ -502,70 +516,84 @@ void file_mgr_handle_download(int client_fd, const char *req) {
     fclose(fp);
 }
 
-/* Extract form field from multipart/form-data body */
+static const char *find_bytes(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (!hay || !needle || needle_len == 0 || hay_len < needle_len) return NULL;
+    size_t limit = hay_len - needle_len;
+    for (size_t i = 0; i <= limit; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+/* Extract form field from multipart/form-data body using strictly bounded byte scans. */
 static int extract_multipart_field(const char *body, size_t body_len, const char *field_name, char *out, size_t out_len) {
-    if (!body || !field_name || !out || out_len == 0) return -1;
+    if (!body || body_len < 4 || !field_name || field_name[0] == '\0' || !out || out_len == 0) return -1;
+    out[0] = '\0';
 
-    /* Find the boundary from the first line */
     const char *boundary = body;
-    const char *boundary_end = strstr(boundary, "\r\n");
+    const char *boundary_end = find_bytes(boundary, body_len, "\r\n", 2);
     if (!boundary_end) return -1;
-    size_t boundary_len = boundary_end - boundary;
-    if (boundary_len < 2 || boundary_len > 200) return -1;  /* boundary with -- prefix */
+    size_t boundary_len = (size_t)(boundary_end - boundary);
+    if (boundary_len < 3 || boundary_len > 200) return -1;
+    if (boundary[0] != '-' || boundary[1] != '-') return -1;
+    if (memchr(boundary, '\0', boundary_len) != NULL ||
+        memchr(boundary, '\r', boundary_len) != NULL ||
+        memchr(boundary, '\n', boundary_len) != NULL) {
+        return -1;
+    }
 
-    /* Search for the field - iterate through each part */
+    char name_pat[128];
+    int np_len = snprintf(name_pat, sizeof(name_pat), "name=\"%s\"", field_name);
+    if (np_len <= 0 || (size_t)np_len >= sizeof(name_pat)) return -1;
+
+    const char *body_end = body + body_len;
     const char *part_start = body;
-    while (part_start < body + body_len) {
-        /* Find next boundary */
-        const char *found_boundary = strstr(part_start, boundary);
+    while (part_start < body_end) {
+        const char *found_boundary = find_bytes(part_start, (size_t)(body_end - part_start), boundary, boundary_len);
         if (!found_boundary) break;
 
-        /* Move past boundary + CRLF */
         part_start = found_boundary + boundary_len;
-        if (part_start[0] == '\r' && part_start[1] == '\n') part_start += 2;
+        if (part_start + 2 <= body_end && part_start[0] == '-' && part_start[1] == '-') break;
+        if (part_start + 2 > body_end || part_start[0] != '\r' || part_start[1] != '\n') break;
+        part_start += 2;
 
-        /* Find part headers end */
-        const char *headers_end = strstr(part_start, "\r\n\r\n");
+        const char *headers_end = find_bytes(part_start, (size_t)(body_end - part_start), "\r\n\r\n", 4);
         if (!headers_end) break;
 
-        /* Check if this part has our field name in Content-Disposition */
         const char *disp = part_start;
         int found_field = 0;
         while (disp < headers_end) {
-            const char *line_end = strstr(disp, "\r\n");
+            const char *line_end = find_bytes(disp, (size_t)(headers_end - disp), "\r\n", 2);
             if (!line_end || line_end > headers_end) line_end = headers_end;
-            if (strstr(disp, "name=\"") && strstr(disp, field_name)) {
+            size_t llen = (size_t)(line_end - disp);
+            if (llen >= 20 && strncasecmp(disp, "Content-Disposition:", 20) == 0 &&
+                find_bytes(disp, llen, name_pat, (size_t)np_len) != NULL) {
                 found_field = 1;
                 break;
             }
-            disp = line_end + 2;
+            disp = (line_end < headers_end) ? (line_end + 2) : headers_end;
         }
 
-        if (found_field) {
-            /* Extract field value (after headers) */
-            const char *value_start = headers_end + 4;
-            const char *next_boundary = strstr(value_start, boundary);
-            size_t value_len = next_boundary ? (next_boundary - value_start) : (body + body_len - value_start);
+        const char *value_start = headers_end + 4;
+        if (value_start > body_end) break;
+        const char *next_boundary = find_bytes(value_start, (size_t)(body_end - value_start), boundary, boundary_len);
 
-            /* Trim trailing \r\n */
+        if (found_field) {
+            size_t value_len = next_boundary ? (size_t)(next_boundary - value_start) : (size_t)(body_end - value_start);
             while (value_len > 0 && (value_start[value_len - 1] == '\r' || value_start[value_len - 1] == '\n')) {
                 value_len--;
             }
-
-            if (value_len >= out_len) value_len = out_len - 1;
+            if (memchr(value_start, '\0', value_len) != NULL) return -1;
+            if (value_len >= out_len) return -1;
             memcpy(out, value_start, value_len);
             out[value_len] = '\0';
             return 0;
         }
 
-        /* Move to after this part (find next boundary after headers) */
-        part_start = headers_end + 4;
-        const char *next_boundary = strstr(part_start, boundary);
-        if (next_boundary) {
-            part_start = next_boundary;
-        } else {
-            break;
-        }
+        if (!next_boundary) break;
+        part_start = next_boundary;
     }
     return -1;
 }
@@ -591,8 +619,12 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     }
 
     int64_t content_len = parse_content_length(req, body_start);
-    if (content_len < 0) {
+    if (content_len == -1) {
         send_http_json(client_fd, "411 Length Required", "{\"ok\":false,\"error\":\"Content-Length ausente\"}");
+        return;
+    }
+    if (content_len < 0) {
+        send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Content-Length invalido\"}");
         return;
     }
 
@@ -604,7 +636,12 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
         mkdir("/data/pkg", 0755);
     }
 #else
-    if (strncmp(path, "./pkg/", 6) == 0) {
+    if (strncmp(path, "/data/pkg/", 10) == 0) {
+        char pkg_path[PATH_MAX];
+        const char *root = get_host_root();
+        snprintf(pkg_path, sizeof(pkg_path), "%s/data/pkg", root);
+        mkdir(pkg_path, 0755);
+    } else if (strncmp(path, "./pkg/", 6) == 0 || strncmp(path, "/pkg/", 5) == 0) {
         char pkg_path[PATH_MAX];
         const char *root = get_host_root();
         snprintf(pkg_path, sizeof(pkg_path), "%s/pkg", root);
@@ -640,7 +677,7 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     char *buf = malloc(STREAM_CHUNK);
     if (!buf) {
         fclose(fp);
-        unlink(path);
+        unlink(full_path);
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Sem memoria\"}");
         return;
     }
@@ -648,7 +685,11 @@ void file_mgr_handle_upload(int client_fd, const char *req, const char *body_sta
     while (!write_err && remaining > 0) {
         size_t want = (remaining < (uint64_t)STREAM_CHUNK) ? (size_t)remaining : STREAM_CHUNK;
         ssize_t n = recv(client_fd, buf, want, 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
             write_err = 1;
             break;
@@ -804,7 +845,7 @@ void file_mgr_handle_copy(int client_fd, const char *req, const char *body) {
 
 void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_start, size_t body_avail) {
     char path[256];
-    if (extract_form_param(body_start, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
+    if (extract_query_param(req, "path", path, sizeof(path)) != 0 || !is_writable_path(path)) {
         send_http_json(client_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"Destino protegido\"}");
         return;
     }
@@ -818,8 +859,12 @@ void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_
     virtual_to_full_path(path, full_path, sizeof(full_path));
 
     /* Atomic write: write to temp file in same directory, then rename */
-    char tmp_path[PATH_MAX];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.orbistmp", full_path);
+    char tmp_path[PATH_MAX + 16];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.orbistmp", full_path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Caminho muito longo\"}");
+        return;
+    }
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         send_http_json(client_fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Erro ao criar arquivo temporario\"}");
@@ -836,7 +881,11 @@ void file_mgr_handle_save_text(int client_fd, const char *req, const char *body_
     while (!err && remaining > 0) {
         size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
         ssize_t n = recv(client_fd, buf, want, 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) err = 1;
         remaining -= (size_t)n;
     }
@@ -1250,11 +1299,15 @@ void file_mgr_handle_webkitty(int client_fd, const char *req) {
         return;
     }
 
-    char full[512];
-    snprintf(full, sizeof(full), "%s/%s", WEBKITTY_DIR, rel);
+    char full[PATH_MAX];
+    int fn = snprintf(full, sizeof(full), "%s/%s", WEBKITTY_DIR, rel);
+    if (fn < 0 || (size_t)fn >= sizeof(full)) {
+        send_http_bytes(client_fd, "400 Bad Request", "text/plain; charset=utf-8", NULL, "Bad Request", 11);
+        return;
+    }
 
-    struct stat st;
-    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+    char base_real[PATH_MAX], full_real[PATH_MAX];
+    if (realpath(WEBKITTY_DIR, base_real) == NULL || realpath(full, full_real) == NULL) {
         if (strcmp(rel, "index.html") == 0) {
             const char *msg =
                 "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='utf-8'>"
@@ -1269,14 +1322,25 @@ void file_mgr_handle_webkitty(int client_fd, const char *req) {
         send_http_bytes(client_fd, "404 Not Found", "text/plain; charset=utf-8", NULL, "Not Found", 9);
         return;
     }
+    size_t blen = strlen(base_real);
+    if (strncmp(full_real, base_real, blen) != 0 || full_real[blen] != '/') {
+        send_http_bytes(client_fd, "403 Forbidden", "text/plain; charset=utf-8", NULL, "Forbidden", 9);
+        return;
+    }
 
-    FILE *fp = fopen(full, "rb");
+    struct stat st;
+    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode) || stat(full_real, &st) != 0 || !S_ISREG(st.st_mode)) {
+        send_http_bytes(client_fd, "404 Not Found", "text/plain; charset=utf-8", NULL, "Not Found", 9);
+        return;
+    }
+
+    FILE *fp = fopen(full_real, "rb");
     if (!fp) {
         send_http_bytes(client_fd, "403 Forbidden", "text/plain; charset=utf-8", NULL, "Forbidden", 9);
         return;
     }
 
-    const char *ctype = guess_mime(full);
+    const char *ctype = guess_mime(full_real);
     /* Allow PS4 ApplicationCache to store WebKitty offline */
     char hdr[384];
     int hlen = snprintf(
