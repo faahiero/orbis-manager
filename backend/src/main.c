@@ -36,9 +36,10 @@ void orbis_buzzer(int mode) {
     fflush(stdout);
 }
 
-void orbis_reboot(void) {
+int orbis_reboot(void) {
     printf("[POWER] Reboot solicitado (simulado)\n");
     fflush(stdout);
+    return 0;
 }
 #else
 typedef struct notify_request {
@@ -48,7 +49,8 @@ typedef struct notify_request {
 
 int sceKernelSendNotificationRequest(int device, notify_request_t *req, size_t size, int blocking);
 int sceKernelIccSetBuzzer(int mode);
-int sceKernelReboot(void);
+extern int sceSystemStateMgrReboot(void);
+extern int sceSystemServiceRequestReboot(void);
 
 void orbis_notify(const char *msg) {
     notify_request_t req;
@@ -61,8 +63,26 @@ void orbis_buzzer(int mode) {
     sceKernelIccSetBuzzer(mode);
 }
 
-void orbis_reboot(void) {
-    sceKernelReboot();
+int orbis_reboot(void) {
+    /* Prefer high-level SceSystemService reboot so SceShellUI displays the
+     * normal "Restarting PS4" screen and gracefully closes apps. Fall back
+     * to SceSystemStateMgr only if the request API returns an error.
+     * Never call sceKernelReboot() directly from a payload. */
+    int rc = sceSystemServiceRequestReboot();
+    if (rc == 0) {
+        orbis_log_add("POWER", "sceSystemServiceRequestReboot() OK");
+        return 0;
+    }
+    orbis_log_add("ERR", "sceSystemServiceRequestReboot() falhou: 0x%08x", (unsigned int)rc);
+
+    rc = sceSystemStateMgrReboot();
+    if (rc == 0) {
+        orbis_log_add("POWER", "sceSystemStateMgrReboot() OK");
+        return 0;
+    }
+    orbis_log_add("ERR", "sceSystemStateMgrReboot() falhou: 0x%08x", (unsigned int)rc);
+    orbis_notify("Orbis Manager: falha ao reiniciar com seguranca.");
+    return rc;
 }
 #endif
 

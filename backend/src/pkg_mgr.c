@@ -19,7 +19,7 @@
 #include <strings.h>
 #include <unistd.h>
 
-#define MAX_PKGS       48
+#define MAX_PKGS       96
 #define MAX_PKG_QUEUE  16
 #define PKG_PATH_CAP   512
 #define THREAD_STACK_SZ (512 * 1024)
@@ -29,23 +29,36 @@
 #define PC_STREAM_CHUNK     (128 * 1024)
 #define PC_LIST_MAX_BODY    (256 * 1024)
 
+typedef struct {
+    char host[64];
+    int  port;
+    char name[256];
+    char post[16];
+    int  auto_install;
+} PcPullTask;
+
 static pthread_mutex_t g_pkg_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_job_state[16] = "idle";
 static char g_job_path[PKG_PATH_CAP] = "";
 static char g_job_post[16] = "none";
 static int  g_job_code = 0;
+static uint64_t g_job_done = 0;
+static uint64_t g_job_total = 0;
 static int  g_worker_active = 0;
 static int  g_auto_delete = 0;
 static char g_pkg_queue[MAX_PKG_QUEUE][PKG_PATH_CAP];
 static int  g_q_count = 0;
 
-/* PC pull-install state (guarded by g_pkg_lock) */
+/* PC pull-install state & queue (guarded by g_pkg_lock) */
 static int      g_pc_pull_active = 0;
 static char     g_pc_pull_state[16] = "idle";
 static char     g_pc_pull_name[256] = "";
 static uint64_t g_pc_pull_done = 0;
 static uint64_t g_pc_pull_total = 0;
+static int      g_pc_pull_auto_install = 1;
 static char     g_pc_pull_error[192] = "";
+static PcPullTask g_pc_queue[MAX_PKG_QUEUE];
+static int      g_pc_q_count = 0;
 
 static int spawn_detached_thread(void *(*fn)(void *), void *arg) {
     pthread_attr_t attr;
@@ -91,7 +104,7 @@ typedef struct {
     const char *releaseDate;
     const char *packageType;
     const char *packageSubType;
-    uint32_t    packageSize;
+    uint64_t    packageSize;
 } BgftDownloadParam;
 
 typedef struct {
@@ -102,15 +115,16 @@ typedef struct {
 typedef struct {
     uint32_t bits;
     int32_t  errorResult;
-    uint32_t length;
-    uint32_t transferred;
-    uint32_t lengthTotal;
-    uint32_t transferredTotal;
+    uint64_t length;
+    uint64_t transferred;
+    uint64_t lengthTotal;
+    uint64_t transferredTotal;
     uint32_t numIndex;
     uint32_t numTotal;
     uint32_t restSec;
     uint32_t restSecTotal;
-    int32_t  comparingSpeed;
+    int32_t  preparingPercent;
+    int32_t  localCopyPercent;
     uint8_t  pad[64];
 } BgftTaskProgress;
 
@@ -234,7 +248,7 @@ static int install_pkg_bgft(const char *install_path, const char *display_name) 
 
     /* Wait for native background installer to finish before returning/auto-deleting */
     int idle_ticks = 0;
-    uint32_t last_xfer = 0;
+    uint64_t last_xfer = 0;
     for (int i = 0; i < 36000; i++) { /* up to 1 hour @ 100ms */
         BgftTaskProgress prog;
         memset(&prog, 0, sizeof(prog));
@@ -247,6 +261,12 @@ static int install_pkg_bgft(const char *install_path, const char *display_name) 
             orbis_log_add("ERR", "BGFT instalacao erro: 0x%08x", (unsigned int)prog.errorResult);
             return prog.errorResult;
         }
+        if (prog.length > 0) {
+            pthread_mutex_lock(&g_pkg_lock);
+            g_job_done = prog.transferred;
+            g_job_total = prog.length;
+            pthread_mutex_unlock(&g_pkg_lock);
+        }
         if (prog.length > 0 && prog.transferred >= prog.length) {
             return 0;
         }
@@ -256,7 +276,9 @@ static int install_pkg_bgft(const char *install_path, const char *display_name) 
         } else if (prog.length > 0) {
             idle_ticks++;
             if (idle_ticks > 1200) { /* 120s stalled */
-                orbis_log_add("ERR", "BGFT timeout sem progresso (%u/%u)", prog.transferred, prog.length);
+                orbis_log_add("ERR", "BGFT timeout sem progresso (%llu/%llu)",
+                              (unsigned long long)prog.transferred,
+                              (unsigned long long)prog.length);
                 return -1;
             }
         }
@@ -336,24 +358,35 @@ static void read_pkg_meta(const char *path, char *content_id, size_t cid_len, ch
     }
 }
 
-static void scan_pkg_dir(const char *dir_path, strbuf_t *sb, int *added) {
+static void scan_pkg_dir(const char *dir_path, strbuf_t *sb, int *added, int max_depth) {
+    if (max_depth < 0 || *added >= MAX_PKGS) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
 
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && *added < MAX_PKGS) {
-        if (ent->d_name[0] == '.' || !is_pkg_file(ent->d_name)) continue;
+        if (ent->d_name[0] == '.') continue;
 
-        char full[512];
-        snprintf(full, sizeof(full), "%s/%s", strcmp(dir_path, "/") == 0 ? "" : dir_path, ent->d_name);
+        char full[PKG_PATH_CAP];
+        int n = snprintf(full, sizeof(full), "%s/%s",
+                         strcmp(dir_path, "/") == 0 ? "" : dir_path, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
 
         struct stat st;
-        if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) continue;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            if (max_depth > 0) {
+                scan_pkg_dir(full, sb, added, max_depth - 1);
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || !is_pkg_file(ent->d_name)) continue;
 
         char cid[48], tid[16];
         read_pkg_meta(full, cid, sizeof(cid), tid, sizeof(tid));
 
-        char esc_name[128], esc_path[512], esc_cid[64], esc_tid[32];
+        char esc_name[256], esc_path[1024], esc_cid[64], esc_tid[32];
         json_escape(ent->d_name, esc_name, sizeof(esc_name));
         json_escape(full, esc_path, sizeof(esc_path));
         json_escape(cid, esc_cid, sizeof(esc_cid));
@@ -372,12 +405,15 @@ void pkg_mgr_append_json(strbuf_t *sb) {
     sb_appendf(sb, "[");
     int added = 0;
 #ifdef HOST_SIM
-    scan_pkg_dir(".", sb, &added);
+    scan_pkg_dir(".", sb, &added, 2);
 #else
-    scan_pkg_dir("/data", sb, &added);
-    scan_pkg_dir("/data/pkg", sb, &added);
-    scan_pkg_dir("/mnt/usb0", sb, &added);
-    scan_pkg_dir("/mnt/usb1", sb, &added);
+    scan_pkg_dir("/data", sb, &added, 0);
+    scan_pkg_dir("/data/pkg", sb, &added, 2);
+    for (int i = 0; i <= 7 && added < MAX_PKGS; i++) {
+        char usb_dir[16];
+        snprintf(usb_dir, sizeof(usb_dir), "/mnt/usb%d", i);
+        scan_pkg_dir(usb_dir, sb, &added, 1);
+    }
 #endif
     sb_appendf(sb, "]");
 }
@@ -393,19 +429,35 @@ void pkg_mgr_append_job_json(strbuf_t *sb) {
         pct = (int)((g_pc_pull_done * 100ULL) / g_pc_pull_total);
         if (pct > 100) pct = 100;
     }
-    sb_appendf(sb, "{\"state\":\"%s\",\"path\":\"%s\",\"post\":\"%s\",\"auto_delete\":%s,\"code\":\"0x%08x\",\"queue\":[",
-               g_job_state, esc_p, g_job_post, g_auto_delete ? "true" : "false", (unsigned int)g_job_code);
+    int job_pct = 0;
+    if (g_job_total > 0) {
+        job_pct = (int)((g_job_done * 100ULL) / g_job_total);
+        if (job_pct > 100) job_pct = 100;
+    }
+    sb_appendf(sb,
+               "{\"state\":\"%s\",\"path\":\"%s\",\"post\":\"%s\",\"auto_delete\":%s,\"code\":\"0x%08x\","
+               "\"downloaded\":%llu,\"total\":%llu,\"percent\":%d,\"queue\":[",
+               g_job_state, esc_p, g_job_post, g_auto_delete ? "true" : "false", (unsigned int)g_job_code,
+               (unsigned long long)g_job_done, (unsigned long long)g_job_total, job_pct);
     for (int i = 0; i < g_q_count; i++) {
         char esc_q[512];
         json_escape(g_pkg_queue[i], esc_q, sizeof(esc_q));
         sb_appendf(sb, "%s\"%s\"", i > 0 ? "," : "", esc_q);
     }
     sb_appendf(sb,
-               "],\"pc_pull\":{\"state\":\"%s\",\"name\":\"%s\",\"downloaded\":%llu,\"total\":%llu,\"percent\":%d,\"error\":\"%s\"}}",
+               "],\"pc_pull\":{\"state\":\"%s\",\"name\":\"%s\",\"downloaded\":%llu,\"total\":%llu,"
+               "\"percent\":%d,\"auto_install\":%s,\"error\":\"%s\",\"queue\":[",
                g_pc_pull_state, esc_pc_name,
                (unsigned long long)g_pc_pull_done,
                (unsigned long long)g_pc_pull_total,
-               pct, esc_pc_err);
+               pct, g_pc_pull_auto_install ? "true" : "false", esc_pc_err);
+    for (int i = 0; i < g_pc_q_count; i++) {
+        char esc_pq[512];
+        json_escape(g_pc_queue[i].name, esc_pq, sizeof(esc_pq));
+        sb_appendf(sb, "%s{\"name\":\"%s\",\"auto_install\":%s}",
+                   i > 0 ? "," : "", esc_pq, g_pc_queue[i].auto_install ? "true" : "false");
+    }
+    sb_appendf(sb, "]}}");
     pthread_mutex_unlock(&g_pkg_lock);
 }
 
@@ -431,6 +483,8 @@ static void *pkg_install_worker(void *arg) {
         snprintf(g_job_state, sizeof(g_job_state), "installing");
         snprintf(g_job_path, sizeof(g_job_path), "%s", path);
         g_job_code = 0;
+        g_job_done = 0;
+        g_job_total = 0;
         pthread_mutex_unlock(&g_pkg_lock);
 
         int rc = 0;
@@ -469,6 +523,7 @@ static void *pkg_install_worker(void *arg) {
         pthread_mutex_lock(&g_pkg_lock);
         snprintf(g_job_state, sizeof(g_job_state), "%s", rc == 0 ? "done" : "error");
         g_job_code = rc;
+        if (rc == 0 && g_job_total > 0) g_job_done = g_job_total;
         int should_del = (rc == 0 && g_auto_delete);
         pthread_mutex_unlock(&g_pkg_lock);
 
@@ -498,8 +553,29 @@ void pkg_mgr_set_auto_delete(int enabled) {
 void pkg_mgr_clear_queue(void) {
     pthread_mutex_lock(&g_pkg_lock);
     g_q_count = 0;
+    if (!g_worker_active) {
+        snprintf(g_job_state, sizeof(g_job_state), "idle");
+        g_job_path[0] = '\0';
+        g_job_code = 0;
+        g_job_done = 0;
+        g_job_total = 0;
+    }
     pthread_mutex_unlock(&g_pkg_lock);
-    orbis_log_add("PKG", "Fila de PKG limpa");
+    orbis_log_add("PKG", "Fila/status de PKG limpo");
+}
+
+void pkg_mgr_pc_clear_queue(void) {
+    pthread_mutex_lock(&g_pkg_lock);
+    g_pc_q_count = 0;
+    if (!g_pc_pull_active) {
+        snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "idle");
+        g_pc_pull_name[0] = '\0';
+        g_pc_pull_done = 0;
+        g_pc_pull_total = 0;
+        g_pc_pull_error[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_pkg_lock);
+    orbis_log_add("PKG", "Fila/status de copia do PC limpo");
 }
 
 int pkg_mgr_set_post_action(const char *post_action) {
@@ -875,16 +951,8 @@ int pkg_mgr_pc_list(const char *host_in, int port_in, strbuf_t *out_json) {
     return 0;
 }
 
-typedef struct {
-    char host[64];
-    int  port;
-    char name[256];
-    char post[16];
-} PcPullTask;
-
 static void pc_pull_set_error(const char *msg) {
     pthread_mutex_lock(&g_pkg_lock);
-    g_pc_pull_active = 0;
     snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "error");
     snprintf(g_pc_pull_error, sizeof(g_pc_pull_error), "%s", msg ? msg : "Erro desconhecido");
     pthread_mutex_unlock(&g_pkg_lock);
@@ -892,208 +960,233 @@ static void pc_pull_set_error(const char *msg) {
 }
 
 static void *pc_pull_worker(void *arg) {
-    PcPullTask *task = (PcPullTask *)arg;
-    char enc_name[1024];
-    if (url_encode_query_val(task->name, enc_name, sizeof(enc_name)) != 0) {
-        pc_pull_set_error("Nome de arquivo muito longo");
-        free(task);
-        return NULL;
-    }
+    (void)arg;
+    while (1) {
+        PcPullTask task;
+        pthread_mutex_lock(&g_pkg_lock);
+        if (g_pc_q_count == 0) {
+            g_pc_pull_active = 0;
+            pthread_mutex_unlock(&g_pkg_lock);
+            break;
+        }
+        task = g_pc_queue[0];
+        for (int i = 1; i < g_pc_q_count; i++) {
+            g_pc_queue[i - 1] = g_pc_queue[i];
+        }
+        g_pc_q_count--;
+        snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "downloading");
+        snprintf(g_pc_pull_name, sizeof(g_pc_pull_name), "%s", task.name);
+        g_pc_pull_done = 0;
+        g_pc_pull_total = 0;
+        g_pc_pull_auto_install = task.auto_install;
+        g_pc_pull_error[0] = '\0';
+        pthread_mutex_unlock(&g_pkg_lock);
 
-    int fd = pc_tcp_connect(task->host, task->port, PC_DL_TIMEOUT_SEC);
-    if (fd < 0) {
-        pc_pull_set_error("Nao foi possivel conectar ao SuperPSX no PC");
-        free(task);
-        return NULL;
-    }
+        char enc_name[1024];
+        if (url_encode_query_val(task.name, enc_name, sizeof(enc_name)) != 0) {
+            pc_pull_set_error("Nome de arquivo muito longo");
+            continue;
+        }
 
-    char req[1536];
-    int req_len = snprintf(req, sizeof(req),
-                           "GET /api/local/downloads/file?name=%s HTTP/1.1\r\n"
-                           "Host: %s:%d\r\n"
-                           "Connection: close\r\n\r\n",
-                           enc_name, task->host, task->port);
-    if (req_len < 0 || (size_t)req_len >= sizeof(req) || send_all(fd, req, (size_t)req_len) != 0) {
-        close(fd);
-        pc_pull_set_error("Falha ao solicitar arquivo ao PC");
-        free(task);
-        return NULL;
-    }
+        int fd = pc_tcp_connect(task.host, task.port, PC_DL_TIMEOUT_SEC);
+        if (fd < 0) {
+            pc_pull_set_error("Nao foi possivel conectar ao SuperPSX no PC");
+            continue;
+        }
 
-    char hdr_buf[8192];
-    size_t hdr_len = 0, body_init = 0;
-    char *body_ptr = NULL;
-    if (read_http_headers(fd, hdr_buf, sizeof(hdr_buf), &hdr_len, &body_ptr, &body_init) != 0) {
-        close(fd);
-        pc_pull_set_error("Cabecalho HTTP invalido vindo do PC");
-        free(task);
-        return NULL;
-    }
+        char req[1536];
+        int req_len = snprintf(req, sizeof(req),
+                               "GET /api/local/downloads/file?name=%s HTTP/1.1\r\n"
+                               "Host: %s:%d\r\n"
+                               "Connection: close\r\n\r\n",
+                               enc_name, task.host, task.port);
+        if (req_len < 0 || (size_t)req_len >= sizeof(req) || send_all(fd, req, (size_t)req_len) != 0) {
+            close(fd);
+            pc_pull_set_error("Falha ao solicitar arquivo ao PC");
+            continue;
+        }
 
-    int status = parse_http_status(hdr_buf);
-    if (status != 200) {
-        close(fd);
-        char emsg[96];
-        snprintf(emsg, sizeof(emsg), "SuperPSX retornou HTTP %d ao baixar arquivo", status);
-        pc_pull_set_error(emsg);
-        free(task);
-        return NULL;
-    }
+        char hdr_buf[8192];
+        size_t hdr_len = 0, body_init = 0;
+        char *body_ptr = NULL;
+        if (read_http_headers(fd, hdr_buf, sizeof(hdr_buf), &hdr_len, &body_ptr, &body_init) != 0) {
+            close(fd);
+            pc_pull_set_error("Cabecalho HTTP invalido vindo do PC");
+            continue;
+        }
 
-    int64_t content_len = parse_hdr_content_length(hdr_buf, hdr_buf + hdr_len);
-    pthread_mutex_lock(&g_pkg_lock);
-    g_pc_pull_total = content_len > 0 ? (uint64_t)content_len : 0;
-    g_pc_pull_done = 0;
-    pthread_mutex_unlock(&g_pkg_lock);
+        int status = parse_http_status(hdr_buf);
+        if (status != 200) {
+            close(fd);
+            char emsg[96];
+            snprintf(emsg, sizeof(emsg), "SuperPSX retornou HTTP %d ao baixar arquivo", status);
+            pc_pull_set_error(emsg);
+            continue;
+        }
 
-    char pkg_dir[PATH_MAX], part_path[PATH_MAX], final_path[PATH_MAX];
+        int64_t content_len = parse_hdr_content_length(hdr_buf, hdr_buf + hdr_len);
+        pthread_mutex_lock(&g_pkg_lock);
+        g_pc_pull_total = content_len > 0 ? (uint64_t)content_len : 0;
+        g_pc_pull_done = 0;
+        pthread_mutex_unlock(&g_pkg_lock);
+
+        char pkg_dir[PATH_MAX], part_path[PATH_MAX], final_path[PATH_MAX];
 #ifdef HOST_SIM
-    char root[PATH_MAX];
-    if (get_sim_root(root, sizeof(root)) != 0) {
-        close(fd);
-        pc_pull_set_error("ORBIS_ROOT invalido");
-        free(task);
-        return NULL;
-    }
-    snprintf(pkg_dir, sizeof(pkg_dir), "%s/data/pkg", root);
-    char data_dir[PATH_MAX];
-    snprintf(data_dir, sizeof(data_dir), "%s/data", root);
-    mkdir(data_dir, 0755);
+        char root[PATH_MAX];
+        if (get_sim_root(root, sizeof(root)) != 0) {
+            close(fd);
+            pc_pull_set_error("ORBIS_ROOT invalido");
+            continue;
+        }
+        snprintf(pkg_dir, sizeof(pkg_dir), "%s/data/pkg", root);
+        char data_dir[PATH_MAX];
+        snprintf(data_dir, sizeof(data_dir), "%s/data", root);
+        mkdir(data_dir, 0755);
 #else
-    snprintf(pkg_dir, sizeof(pkg_dir), "/data/pkg");
+        snprintf(pkg_dir, sizeof(pkg_dir), "/data/pkg");
 #endif
-    mkdir(pkg_dir, 0755);
+        mkdir(pkg_dir, 0755);
 
-    if (snprintf(final_path, sizeof(final_path), "%s/%s", pkg_dir, task->name) >= (int)sizeof(final_path) ||
-        snprintf(part_path, sizeof(part_path), "%s/%s.part", pkg_dir, task->name) >= (int)sizeof(part_path)) {
+        if (snprintf(final_path, sizeof(final_path), "%s/%s", pkg_dir, task.name) >= (int)sizeof(final_path) ||
+            snprintf(part_path, sizeof(part_path), "%s/%s.part", pkg_dir, task.name) >= (int)sizeof(part_path)) {
+            close(fd);
+            pc_pull_set_error("Caminho de destino muito longo");
+            continue;
+        }
+
+        FILE *fp = fopen(part_path, "wb");
+        if (!fp) {
+            close(fd);
+            pc_pull_set_error("Falha ao criar arquivo temporario em /data/pkg");
+            continue;
+        }
+
+        char *buf = malloc(PC_STREAM_CHUNK);
+        if (!buf) {
+            fclose(fp);
+            unlink(part_path);
+            close(fd);
+            pc_pull_set_error("Sem memoria para download");
+            continue;
+        }
+
+        uint64_t received = 0;
+        int io_err = 0;
+        if (body_init > 0) {
+            if (fwrite(body_ptr, 1, body_init, fp) != body_init) io_err = 1;
+            else received += (uint64_t)body_init;
+        }
+        if (!io_err) {
+            pthread_mutex_lock(&g_pkg_lock);
+            g_pc_pull_done = received;
+            pthread_mutex_unlock(&g_pkg_lock);
+        }
+
+        while (!io_err && (content_len < 0 || received < (uint64_t)content_len)) {
+            ssize_t n = recv(fd, buf, PC_STREAM_CHUNK, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                io_err = 1;
+                break;
+            }
+            if (n == 0) break;
+            if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+                io_err = 1;
+                break;
+            }
+            received += (uint64_t)n;
+            pthread_mutex_lock(&g_pkg_lock);
+            g_pc_pull_done = received;
+            pthread_mutex_unlock(&g_pkg_lock);
+        }
+
+        free(buf);
         close(fd);
-        pc_pull_set_error("Caminho de destino muito longo");
-        free(task);
-        return NULL;
-    }
+        if (fflush(fp) != 0) io_err = 1;
+        if (fclose(fp) != 0) io_err = 1;
 
-    FILE *fp = fopen(part_path, "wb");
-    if (!fp) {
-        close(fd);
-        pc_pull_set_error("Falha ao criar arquivo temporario em /data/pkg");
-        free(task);
-        return NULL;
-    }
+        if (io_err || (content_len >= 0 && received != (uint64_t)content_len)) {
+            unlink(part_path);
+            pc_pull_set_error("Transferencia interrompida ou incompleta");
+            continue;
+        }
 
-    char *buf = malloc(PC_STREAM_CHUNK);
-    if (!buf) {
-        fclose(fp);
-        unlink(part_path);
-        close(fd);
-        pc_pull_set_error("Sem memoria para download");
-        free(task);
-        return NULL;
-    }
+        if (rename(part_path, final_path) != 0) {
+            unlink(part_path);
+            pc_pull_set_error("Falha ao finalizar arquivo em /data/pkg");
+            continue;
+        }
 
-    uint64_t received = 0;
-    int io_err = 0;
-    if (body_init > 0) {
-        if (fwrite(body_ptr, 1, body_init, fp) != body_init) io_err = 1;
-        else received += (uint64_t)body_init;
-    }
-    if (!io_err) {
+        orbis_log_add("PKG", "PKG copiado do PC: %s (%llu bytes)", final_path, (unsigned long long)received);
+
+        if (task.auto_install) {
+            int q_rc = pkg_mgr_install_async(final_path, task.post);
+            if (q_rc != 0) {
+                pc_pull_set_error("Arquivo copiado, mas falhou ao enfileirar instalacao");
+                continue;
+            }
+        }
+
         pthread_mutex_lock(&g_pkg_lock);
+        snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "done");
         g_pc_pull_done = received;
+        if (g_pc_pull_total == 0) g_pc_pull_total = received;
+        g_pc_pull_error[0] = '\0';
         pthread_mutex_unlock(&g_pkg_lock);
     }
-
-    while (!io_err && (content_len < 0 || received < (uint64_t)content_len)) {
-        ssize_t n = recv(fd, buf, PC_STREAM_CHUNK, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            io_err = 1;
-            break;
-        }
-        if (n == 0) break;
-        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
-            io_err = 1;
-            break;
-        }
-        received += (uint64_t)n;
-        pthread_mutex_lock(&g_pkg_lock);
-        g_pc_pull_done = received;
-        pthread_mutex_unlock(&g_pkg_lock);
-    }
-
-    free(buf);
-    close(fd);
-    if (fflush(fp) != 0) io_err = 1;
-    if (fclose(fp) != 0) io_err = 1;
-
-    if (io_err || (content_len >= 0 && received != (uint64_t)content_len)) {
-        unlink(part_path);
-        pc_pull_set_error("Transferencia interrompida ou incompleta");
-        free(task);
-        return NULL;
-    }
-
-    if (rename(part_path, final_path) != 0) {
-        unlink(part_path);
-        pc_pull_set_error("Falha ao finalizar arquivo em /data/pkg");
-        free(task);
-        return NULL;
-    }
-
-    orbis_log_add("PKG", "PKG baixado do PC: %s (%llu bytes)", final_path, (unsigned long long)received);
-
-    int q_rc = pkg_mgr_install_async(final_path, task->post);
-    if (q_rc != 0) {
-        pc_pull_set_error("Arquivo baixado, mas falhou ao enfileirar instalacao");
-        free(task);
-        return NULL;
-    }
-
-    pthread_mutex_lock(&g_pkg_lock);
-    g_pc_pull_active = 0;
-    snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "done");
-    g_pc_pull_done = received;
-    if (g_pc_pull_total == 0) g_pc_pull_total = received;
-    g_pc_pull_error[0] = '\0';
-    pthread_mutex_unlock(&g_pkg_lock);
-    free(task);
     return NULL;
 }
 
-int pkg_mgr_pc_install_async(const char *host_in, int port_in, const char *name, const char *post_action) {
+int pkg_mgr_pc_install_async(const char *host_in, int port_in, const char *name, const char *post_action, int auto_install) {
     if (!is_valid_pc_filename(name)) return -1;
 
-    PcPullTask *task = calloc(1, sizeof(*task));
-    if (!task) return -1;
-    if (resolve_pc_target(host_in, port_in, task->host, sizeof(task->host), &task->port) != 0) {
-        free(task);
+    PcPullTask task;
+    memset(&task, 0, sizeof(task));
+    if (resolve_pc_target(host_in, port_in, task.host, sizeof(task.host), &task.port) != 0) {
         return -1;
     }
-    snprintf(task->name, sizeof(task->name), "%s", name);
+    snprintf(task.name, sizeof(task.name), "%s", name);
+    task.auto_install = auto_install ? 1 : 0;
     if (post_action && strcmp(post_action, "buzzer") == 0) {
-        snprintf(task->post, sizeof(task->post), "buzzer");
+        snprintf(task.post, sizeof(task.post), "buzzer");
     } else {
-        snprintf(task->post, sizeof(task->post), "none");
+        snprintf(task.post, sizeof(task.post), "none");
     }
 
     pthread_mutex_lock(&g_pkg_lock);
-    if (g_pc_pull_active) {
+    if (g_pc_pull_active && strcmp(g_pc_pull_name, name) == 0) {
         pthread_mutex_unlock(&g_pkg_lock);
-        free(task);
+        return -3;
+    }
+    for (int i = 0; i < g_pc_q_count; i++) {
+        if (strcmp(g_pc_queue[i].name, name) == 0) {
+            /* Upgrade copy-only queued item to auto_install if requested */
+            if (task.auto_install) g_pc_queue[i].auto_install = 1;
+            pthread_mutex_unlock(&g_pkg_lock);
+            return -3;
+        }
+    }
+    if (g_pc_q_count >= MAX_PKG_QUEUE) {
+        pthread_mutex_unlock(&g_pkg_lock);
         return -2;
     }
-    g_pc_pull_active = 1;
-    snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "downloading");
-    snprintf(g_pc_pull_name, sizeof(g_pc_pull_name), "%s", name);
-    g_pc_pull_done = 0;
-    g_pc_pull_total = 0;
-    g_pc_pull_error[0] = '\0';
+    g_pc_queue[g_pc_q_count++] = task;
+    int need_start = !g_pc_pull_active;
+    if (need_start) g_pc_pull_active = 1;
     pthread_mutex_unlock(&g_pkg_lock);
 
-    if (spawn_detached_thread(pc_pull_worker, task) != 0) {
-        pc_pull_set_error("Falha ao iniciar thread de download");
-        free(task);
-        return -1;
+    if (need_start) {
+        if (spawn_detached_thread(pc_pull_worker, NULL) != 0) {
+            pthread_mutex_lock(&g_pkg_lock);
+            g_pc_pull_active = 0;
+            g_pc_q_count = 0;
+            snprintf(g_pc_pull_state, sizeof(g_pc_pull_state), "error");
+            snprintf(g_pc_pull_error, sizeof(g_pc_pull_error), "Falha ao iniciar thread de copia");
+            pthread_mutex_unlock(&g_pkg_lock);
+            return -1;
+        }
     }
-    orbis_log_add("PKG", "Baixando do PC (%s:%d): %s", task->host, task->port, name);
+    orbis_log_add("PKG", "Enfileirado do PC (%s:%d, instalar=%d): %s",
+                  task.host, task.port, task.auto_install, name);
     return 0;
 }

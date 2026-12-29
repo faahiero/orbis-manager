@@ -24,7 +24,7 @@ const ProcessesTab = lazy(() => import('./components/tabs/ProcessesTab'));
 const LogsTab = lazy(() => import('./components/tabs/LogsTab'));
 const SettingsTab = lazy(() => import('./components/tabs/SettingsTab'));
 
-const TEXT_PREVIEW_RE = /\.(txt|log|ini|json|md|c|h|js|css|html|xml|cfg|conf|yaml|yml|sh|csv)$/;
+import { IMAGE_PREVIEW_RE, VIDEO_PREVIEW_RE, TEXT_PREVIEW_RE, TEXT_PREVIEW_MAX_BYTES } from './utils/preview';
 
 function LoadingFallback() {
   return <div className="om-card" style={{ textAlign: 'center', padding: 40 }}>Carregando...</div>;
@@ -107,7 +107,6 @@ export default function App() {
   const [pkgs, setPkgs] = useState([]);
   const [pcPkgs, setPcPkgs] = useState(null);
   const [plugins, setPlugins] = useState([]);
-  const [manualPkgPath, setManualPkgPath] = useState('');
   const [preview, setPreview] = useState(null);
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [promptModal, setPromptModal] = useState(null);
@@ -116,6 +115,13 @@ export default function App() {
   const [qrOpen, setQrOpen] = useState(false);
   const [qrUrl, setQrUrl] = useState('');
   const [postAction, setPostAction] = useState('none');
+  const [autoInstallUpload, setAutoInstallUpload] = useState(() => {
+    try {
+      return localStorage.getItem('om_pkg_auto_install') !== '0';
+    } catch {
+      return true;
+    }
+  });
   const [fanRules, setFanRules] = useState([]);
   const [cleanupItems, setCleanupItems] = useState([]);
   const [klogText, setKlogText] = useState('');
@@ -238,7 +244,7 @@ export default function App() {
     if (t === 'home' || t === 'saves' || t === 'media' || t === 'logs') {
       await fetchCoreLibrary();
     } else if (t === 'pkg') {
-      await Promise.all([fetchPkgs(), fetchPcPkgs()]);
+      await Promise.all([fetchPkgs(), fetchPcPkgs(), fetchCoreLibrary()]);
     } else if (t === 'payloads') {
       await fetchPlugins();
     } else if (t === 'settings') {
@@ -305,6 +311,20 @@ export default function App() {
     }
   }, [tab]);
 
+  const prevPkgStatesRef = useRef({ pull: 'idle', job: 'idle' });
+  useEffect(() => {
+    const pullState = status?.pkg_job?.pc_pull?.state || 'idle';
+    const jobState = status?.pkg_job?.state || 'idle';
+    const prev = prevPkgStatesRef.current;
+    const pullDone = prev.pull === 'downloading' && pullState !== 'downloading';
+    const jobDone = prev.job === 'installing' && jobState !== 'installing';
+    prevPkgStatesRef.current = { pull: pullState, job: jobState };
+    if ((pullDone || jobDone) && tabRef.current === 'pkg') {
+      fetchPkgs();
+      if (jobDone) fetchCoreLibrary();
+    }
+  }, [status?.pkg_job?.pc_pull?.state, status?.pkg_job?.state]);
+
   useEffect(() => {
     fetchStatus();
     fetchCoreLibrary();
@@ -364,12 +384,12 @@ export default function App() {
     if (!full) return;
     const lower = name.toLowerCase();
     const url = `/api/files/download?path=${encodeURIComponent(full)}&inline=1`;
-    if (/\.(png|jpg|jpeg|gif|webp)$/.test(lower)) {
+    if (IMAGE_PREVIEW_RE.test(lower)) {
       setPreview({ type: 'image', name, url });
-    } else if (/\.(mp4|webm)$/.test(lower)) {
+    } else if (VIDEO_PREVIEW_RE.test(lower)) {
       setPreview({ type: 'video', name, url });
     } else if (TEXT_PREVIEW_RE.test(lower)) {
-      if (sizeBytes > 512 * 1024) {
+      if (sizeBytes > TEXT_PREVIEW_MAX_BYTES) {
         showToast('Arquivo grande (> 512 KB): iniciando download');
         window.location.href = `/api/files/download?path=${encodeURIComponent(full)}`;
         return;
@@ -465,6 +485,34 @@ export default function App() {
   const powerAction = async (act, ask) => {
     setPowerOpen(false);
     const run = async () => {
+      if (act === 'reboot' || act === 'exit') {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const r = await fetch('/api/power', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            body: new URLSearchParams({ action: act }).toString(),
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (!r.ok) {
+            const data = await parseResponseJson(r);
+            showToast(data?.error || `Erro ao executar comando ${act}`);
+            return false;
+          }
+        } catch {
+          clearTimeout(timer);
+          // Expected if the console drops the connection while shutting down/rebooting.
+        }
+        setOnline(false);
+        showToast(
+          act === 'reboot'
+            ? 'Reinício limpo enviado! Após ligar, reative o GoldHEN.'
+            : 'Orbis Manager encerrado.'
+        );
+        return true;
+      }
       const res = await postJson('/api/power', { action: act });
       if (!res.ok) {
         showToast(res.error || `Erro ao executar comando ${act}`);
@@ -516,15 +564,36 @@ export default function App() {
     return true;
   };
 
-  const installPcPkg = async (name) => {
-    const res = await postJson('/api/pkg/pc/install', { name, post: postAction });
+  const installPcPkg = async (name, autoInstall = true) => {
+    const res = await postJson('/api/pkg/pc/install', {
+      name,
+      post: postAction,
+      install: autoInstall ? 1 : 0,
+    });
     if (!res.ok) {
-      showToast(res.error || 'Erro ao baixar do PC');
+      showToast(res.error || 'Erro ao enviar do PC');
       return false;
     }
-    showToast('Transferindo do PC para o PS4...');
+    showToast(autoInstall ? 'Adicionado à fila de cópia e instalação!' : 'Adicionado à fila de cópia (/data/pkg)!');
     fetchStatus();
     return true;
+  };
+
+  const handleDeletePkg = (pkgPath, pkgName) => {
+    setConfirmModal({
+      title: 'Excluir PKG do PS4',
+      msg: `Apagar permanentemente ${pkgName || pkgPath}?`,
+      onConfirm: async () => {
+        const res = await postJson('/api/files/delete', { path: pkgPath });
+        if (!res.ok) {
+          showToast(res.error || 'Erro ao excluir PKG');
+          return false;
+        }
+        showToast('PKG removido do PS4');
+        fetchPkgs();
+        return true;
+      },
+    });
   };
 
   const launchApp = async (titleId) => {
@@ -571,10 +640,14 @@ export default function App() {
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
-    const dest = isHostSim ? `./${f.name}` : `/data/${f.name}`;
+    const dest = isHostSim ? `./${f.name}` : `/data/pkg/${f.name}`;
     startUploadXhr(f, dest, async () => {
-      showToast('PKG enviado! Enfileirando instalação...');
-      await installPkg(dest);
+      if (autoInstallUpload) {
+        showToast('PKG enviado para /data/pkg! Enfileirando instalação...');
+        await installPkg(dest);
+      } else {
+        showToast('PKG enviado e salvo em /data/pkg!');
+      }
       fetchPkgs();
     });
   };
@@ -685,7 +758,18 @@ export default function App() {
       showToast(res.error || 'Erro ao limpar fila');
       return false;
     }
-    showToast('Fila limpa');
+    showToast('Fila de instalação limpa');
+    fetchStatus();
+    return true;
+  };
+
+  const handleClearPcQueue = async () => {
+    const res = await postJson('/api/pkg/pc/queue/clear');
+    if (!res.ok) {
+      showToast(res.error || 'Erro ao limpar fila do PC');
+      return false;
+    }
+    showToast('Fila de cópia do PC limpa');
     fetchStatus();
     return true;
   };
@@ -779,6 +863,17 @@ export default function App() {
     }
     setPostAction(action);
     return true;
+  };
+
+  const handleAutoInstallToggle = () => {
+    const next = !autoInstallUpload;
+    setAutoInstallUpload(next);
+    try {
+      localStorage.setItem('om_pkg_auto_install', next ? '1' : '0');
+    } catch {
+      /* ignore storage errors */
+    }
+    showToast(next ? 'Auto-instalar ao enviar: ON' : 'Auto-instalar ao enviar: OFF (apenas envia para /data/pkg)');
   };
 
   const handleAutoDeleteToggle = async () => {
@@ -983,18 +1078,20 @@ export default function App() {
                 <PkgTab
                   pkgs={pkgs}
                   pcPkgs={pcPkgs}
-                  onRefreshPc={fetchPcPkgs}
+                  installedApps={lib?.apps || []}
                   onInstallPcPkg={installPcPkg}
+                  onDeletePkg={handleDeletePkg}
                   status={status}
                   postAction={postAction}
-                  manualPkgPath={manualPkgPath}
                   onRefresh={fetchLibrary}
                   onUploadAndInstall={uploadAndInstallPkg}
                   onPostActionChange={handlePostActionChange}
+                  autoInstallUpload={autoInstallUpload}
+                  onAutoInstallToggle={handleAutoInstallToggle}
                   onAutoDeleteToggle={handleAutoDeleteToggle}
-                  onManualPathChange={(e) => setManualPkgPath(e.target.value)}
                   onInstallPkg={installPkg}
                   onClearQueue={handleClearQueue}
+                  onClearPcQueue={handleClearPcQueue}
                 />
               )}
 

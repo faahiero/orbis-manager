@@ -16,12 +16,21 @@ export function PayloadsTab({
             <table className="om-table">
               <thead><tr><th>Payload</th><th>Tamanho</th><th>Ação</th></tr></thead>
               <tbody>
-                {status.payloads.map((p) => (
-                  <tr key={p.name}>
-                    <td className="mono">{p.name}</td><td className="mono">{fmtSize(p.size)}</td>
-                    <td><button type="button" className="om-btn primary" onClick={() => onRunPayload(p.name)}>Executar</button></td>
-                  </tr>
-                ))}
+                {status.payloads.map((p) => {
+                  const isSelf = (p.name || '').toLowerCase() === 'orbismgr.elf';
+                  return (
+                    <tr key={p.name}>
+                      <td className="mono">{p.name}</td><td className="mono">{fmtSize(p.size)}</td>
+                      <td>
+                        {isSelf ? (
+                          <span className="om-pill ok" title="Este é o payload do próprio Orbis Manager já ativo na memória">Em execução</span>
+                        ) : (
+                          <button type="button" className="om-btn primary" onClick={() => onRunPayload(p.name)}>Executar</button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

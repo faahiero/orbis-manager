@@ -21,7 +21,7 @@ typedef struct {
 
 void orbis_notify(const char *msg);
 void orbis_buzzer(int mode);
-void orbis_reboot(void);
+int  orbis_reboot(void);
 
 int  sb_init(strbuf_t *sb, size_t initial_cap);
 void sb_free(strbuf_t *sb);

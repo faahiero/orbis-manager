@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtSize, joinPath } from '../../utils/format';
+import { canPreviewFile } from '../../utils/preview';
 
 function buildBreadcrumbs(path) {
   const clean = (path || '/').replace(/\/+/g, '/');
@@ -108,19 +109,27 @@ export function FilesTab({
     <div className="om-card om-explorer">
       {/* Quick-access favorites */}
       <div className="om-explorer-favs">
-        {quickPaths.map((p) => {
-          const active = browsePath === p || (p !== '/' && browsePath.startsWith(p + '/'));
-          return (
-            <button
-              key={p}
-              type="button"
-              className={`om-btn om-fav-btn ${active ? 'primary' : ''}`}
-              onClick={() => onQuickPathClick(p)}
-            >
-              <span aria-hidden="true">📁</span> {p}
-            </button>
-          );
-        })}
+        {(() => {
+          const normBrowse = (browsePath || '').replace(/\/+$/, '') || '/';
+          const activeQuick = quickPaths
+            .map((qp) => (qp || '').replace(/\/+$/, '') || '/')
+            .filter((qp) => normBrowse === qp || (qp !== '/' && normBrowse.startsWith(qp + '/')))
+            .sort((a, b) => b.length - a.length)[0];
+          return quickPaths.map((p) => {
+            const normP = (p || '').replace(/\/+$/, '') || '/';
+            const active = normP === activeQuick;
+            return (
+              <button
+                key={p}
+                type="button"
+                className={`om-btn om-fav-btn ${active ? 'primary' : ''}`}
+                onClick={() => onQuickPathClick(p)}
+              >
+                <span aria-hidden="true">📁</span> {p}
+              </button>
+            );
+          });
+        })()}
       </div>
 
       {/* Explorer navigation bar */}
@@ -308,7 +317,7 @@ export function FilesTab({
                           type="button"
                           className="om-file-link mono"
                           onClick={() => onOpenPreview(full, e.name, e.size)}
-                          title={`Visualizar ${e.name}`}
+                          title={canPreviewFile(e.name, e.size) ? `Visualizar ${e.name}` : `Baixar ${e.name}`}
                         >
                           <span aria-hidden="true">📄</span>
                           <span>{e.name}</span>
@@ -324,7 +333,9 @@ export function FilesTab({
                           <a className="om-btn" href={'/api/files/zip?path=' + encodeURIComponent(full)}>Baixar .zip</a>
                         ) : (
                           <>
-                            <button type="button" className="om-btn" onClick={() => onOpenPreview(full, e.name, e.size)}>Preview</button>
+                            {canPreviewFile(e.name, e.size) && (
+                              <button type="button" className="om-btn" onClick={() => onOpenPreview(full, e.name, e.size)}>Preview</button>
+                            )}
                             <a className="om-btn" href={'/api/files/download?path=' + encodeURIComponent(full)}>Baixar</a>
                             <button type="button" className="om-btn" onClick={() => onCopyClick(full)}>Copiar</button>
                           </>

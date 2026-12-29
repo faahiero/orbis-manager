@@ -766,23 +766,43 @@ static void handle_client(int client_fd) {
         return;
     }
 
+    if (route_is(req, "POST", "/api/pkg/pc/queue/clear")) {
+        pkg_mgr_pc_clear_queue();
+        send_http_json(client_fd, "200 OK", "{\"ok\":true}");
+        free(req);
+        return;
+    }
+
     if (route_is(req, "POST", "/api/pkg/pc/install")) {
         char body_buf[4096];
         if (read_form_body_or_400(client_fd, req, (size_t)n, hdr_end, body_buf, sizeof(body_buf)) != 0) {
             free(req);
             return;
         }
-        char name[256] = {0}, host[64] = {0}, port_str[16] = {0}, post[16] = {0};
+        char name[256] = {0}, host[64] = {0}, port_str[16] = {0}, post[16] = {0}, inst_str[8] = {0};
         extract_form_param(body_buf, "name", name, sizeof(name));
         extract_form_param(body_buf, "host", host, sizeof(host));
         extract_form_param(body_buf, "post", post, sizeof(post));
+        int auto_install = 1;
+        if (extract_form_param(body_buf, "install", inst_str, sizeof(inst_str)) == 0 && inst_str[0] != '\0') {
+            if (parse_strict_bool(inst_str, &auto_install) != 0) {
+                send_http_json(client_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"Parametro install invalido (use 0 ou 1)\"}");
+                free(req);
+                return;
+            }
+        }
         int port = 0;
         if (extract_form_param(body_buf, "port", port_str, sizeof(port_str)) == 0 && port_str[0] != '\0') {
             port = (int)strtol(port_str, NULL, 10);
         }
-        int rc = pkg_mgr_pc_install_async(host, port, name, post);
+        int rc = pkg_mgr_pc_install_async(host, port, name, post, auto_install);
         if (rc == -2) {
-            send_http_json(client_fd, "409 Conflict", "{\"ok\":false,\"error\":\"Ja existe um download do PC em andamento\"}");
+            send_http_json(client_fd, "409 Conflict", "{\"ok\":false,\"error\":\"Fila de transferencia do PC cheia (max 16)\"}");
+            free(req);
+            return;
+        }
+        if (rc == -3) {
+            send_http_json(client_fd, "409 Conflict", "{\"ok\":false,\"error\":\"Arquivo ja esta sendo copiado ou na fila\"}");
             free(req);
             return;
         }
@@ -1102,6 +1122,7 @@ static void handle_client(int client_fd) {
         if (strcmp(act, "reboot") == 0) {
             orbis_notify("Orbis Manager: sincronizando disco e reiniciando...");
             send_http_json(client_fd, "200 OK", "{\"ok\":true}");
+            shutdown(client_fd, SHUT_WR);
             sync();
             sleep(1);
             orbis_reboot();
