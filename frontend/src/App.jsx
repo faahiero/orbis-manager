@@ -99,6 +99,10 @@ export default function App() {
   const isHostSim = typeof status?.host_sim === 'boolean' ? status.host_sim : fallbackHostSim;
   const quickPaths = isHostSim ? ['/data'] : ['/data', '/data/payloads', '/user/av_contents', '/mnt/usb0'];
   const [browsePath, setBrowsePath] = useState('/data');
+  const [fileHistory, setFileHistory] = useState(['/data']);
+  const [fileHistIdx, setFileHistIdx] = useState(0);
+  const fileHistoryRef = useRef(['/data']);
+  const fileHistIdxRef = useRef(0);
   const [entries, setEntries] = useState([]);
   const [pkgs, setPkgs] = useState([]);
   const [plugins, setPlugins] = useState([]);
@@ -240,16 +244,52 @@ export default function App() {
     await fetchTabData(tabRef.current);
   };
 
-  const loadFiles = async (p) => {
+  const loadFiles = async (p, opts = {}) => {
+    const { push = true } = opts;
     const target = p ?? browsePath;
     const res = await getJson('/api/files?path=' + encodeURIComponent(target));
     if (!res.ok) {
       showToast(res.error || 'Erro ao abrir pasta');
       return false;
     }
-    setBrowsePath(res.data.path || target);
+    const resolved = res.data.path || target;
+    setBrowsePath(resolved);
     setEntries(res.data.entries || []);
+    if (push) {
+      const curHist = fileHistoryRef.current;
+      const curIdx = fileHistIdxRef.current;
+      if (curHist[curIdx] !== resolved) {
+        const nextHist = curHist.slice(0, curIdx + 1);
+        nextHist.push(resolved);
+        fileHistoryRef.current = nextHist;
+        fileHistIdxRef.current = nextHist.length - 1;
+        setFileHistory(nextHist);
+        setFileHistIdx(nextHist.length - 1);
+      }
+    }
     return true;
+  };
+
+  const handleFilesBack = async () => {
+    if (fileHistIdxRef.current <= 0) return;
+    const nextIdx = fileHistIdxRef.current - 1;
+    const target = fileHistoryRef.current[nextIdx];
+    const ok = await loadFiles(target, { push: false });
+    if (ok) {
+      fileHistIdxRef.current = nextIdx;
+      setFileHistIdx(nextIdx);
+    }
+  };
+
+  const handleFilesForward = async () => {
+    if (fileHistIdxRef.current >= fileHistoryRef.current.length - 1) return;
+    const nextIdx = fileHistIdxRef.current + 1;
+    const target = fileHistoryRef.current[nextIdx];
+    const ok = await loadFiles(target, { push: false });
+    if (ok) {
+      fileHistIdxRef.current = nextIdx;
+      setFileHistIdx(nextIdx);
+    }
   };
 
   useEffect(() => {
@@ -899,13 +939,19 @@ export default function App() {
                   quickPaths={quickPaths}
                   browsePath={browsePath}
                   entries={entries}
-                  onQuickPathClick={loadFiles}
+                  canGoBack={fileHistIdx > 0}
+                  canGoForward={fileHistIdx < fileHistory.length - 1}
+                  onBackClick={handleFilesBack}
+                  onForwardClick={handleFilesForward}
+                  onRefreshClick={() => loadFiles(browsePath, { push: false })}
+                  onQuickPathClick={(p) => loadFiles(p)}
                   onPathChange={(e) => setBrowsePath(e.target.value)}
-                  onGoClick={() => loadFiles(browsePath)}
+                  onGoClick={(p) => loadFiles(p ?? browsePath)}
                   onUpClick={() => {
                     if (browsePath === '/' || browsePath === '.') return;
-                    const idx = browsePath.lastIndexOf('/');
-                    loadFiles(idx > 0 ? browsePath.slice(0, idx) : '/');
+                    const normalized = browsePath.replace(/\/+$/, '');
+                    const idx = normalized.lastIndexOf('/');
+                    loadFiles(idx > 0 ? normalized.slice(0, idx) : '/');
                   }}
                   onMkdirClick={() => setMkdirOpen(true)}
                   onUploadChange={uploadFile}

@@ -81,6 +81,175 @@ body {
   text-decoration: underline;
   outline: none;
 }
+
+/* File Explorer */
+.om-explorer-favs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.om-fav-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.om-explorer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.om-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.om-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: var(--bg2, rgba(15, 23, 42, 0.45));
+  color: var(--text, inherit);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.om-icon-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: var(--blue, #3b82f6);
+  color: var(--blue, #3b82f6);
+}
+.om-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.om-addr-bar {
+  flex: 1 1 260px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 34px;
+  padding: 2px 6px 2px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: var(--bg2, rgba(15, 23, 42, 0.45));
+  overflow: hidden;
+}
+.om-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+.om-crumbs::-webkit-scrollbar { display: none; }
+.om-crumb-seg {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.om-crumb-sep {
+  color: var(--muted);
+  padding: 0 3px;
+  user-select: none;
+}
+.om-crumb-btn {
+  background: none;
+  border: 0;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.om-crumb-btn:hover {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text, inherit);
+}
+.om-crumb-btn.current {
+  color: var(--text, inherit);
+  font-weight: 600;
+}
+.om-addr-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.om-addr-edit:hover {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--blue, #3b82f6);
+}
+.om-addr-form {
+  flex: 1 1 260px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.om-addr-input {
+  flex: 1;
+  min-width: 120px;
+  height: 34px;
+}
+.om-explorer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.om-explorer-filter {
+  width: 180px;
+  height: 34px;
+  font-size: 13px;
+}
+.om-sort-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+.om-sort-btn:hover {
+  color: var(--blue, #3b82f6);
+}
+.om-explorer-table tbody tr:hover {
+  background: rgba(148, 163, 184, 0.06);
+}
+.om-explorer-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+  font-size: 12px;
+  color: var(--muted);
+}
 .om-cell-actions {
   display: inline-flex;
   align-items: center;
